@@ -316,10 +316,24 @@ function sampleGreatCircleArc(azimuth: number, start: number, end: number, steps
   return pts;
 }
 
-const AXIS_POS_LINE = 'rgba(142, 193, 172, 0.66)';
-const AXIS_NEG_LINE = 'rgba(208, 163, 155, 0.64)';
+const AXIS_POS_RGB = [142, 193, 172];
+const AXIS_NEG_RGB = [208, 163, 155];
+const AXIS_NEUTRAL_RGB = [176, 190, 184];
 const AXIS_POS_LABEL = '#a5d1be';
 const AXIS_NEG_LABEL = '#dcb3aa';
+const AXIS_GRADIENT_BANDS = 24;
+
+function axisStroke(tone: 'pos' | 'neg', t: number): string {
+  const clamped = Math.min(1, Math.max(0, t));
+  const eased = clamped * clamped * (3 - 2 * clamped);
+  const mix = 0.25 + 0.75 * eased;
+  const target = tone === 'pos' ? AXIS_POS_RGB : AXIS_NEG_RGB;
+  const r = Math.round(AXIS_NEUTRAL_RGB[0] * (1 - mix) + target[0] * mix);
+  const g = Math.round(AXIS_NEUTRAL_RGB[1] * (1 - mix) + target[1] * mix);
+  const b = Math.round(AXIS_NEUTRAL_RGB[2] * (1 - mix) + target[2] * mix);
+  const alpha = 0.28 + 0.5 * eased;
+  return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+}
 
 function sampleMagnitudeRing(magnitude: number, steps = 120): Vec3[] {
   const r2 = magnitude * magnitude;
@@ -336,9 +350,9 @@ function sampleMagnitudeRing(magnitude: number, steps = 120): Vec3[] {
 
 const AXIS_RAYS = [
   { key: 'x-pos', points: sampleGreatCircleArc(0, 0, Math.PI), tone: 'pos' as const },
-  { key: 'x-neg', points: sampleGreatCircleArc(0, -Math.PI, 0), tone: 'neg' as const },
+  { key: 'x-neg', points: sampleGreatCircleArc(0, 0, -Math.PI), tone: 'neg' as const },
   { key: 'y-pos', points: sampleGreatCircleArc(Math.PI / 2, 0, Math.PI), tone: 'pos' as const },
-  { key: 'y-neg', points: sampleGreatCircleArc(Math.PI / 2, -Math.PI, 0), tone: 'neg' as const },
+  { key: 'y-neg', points: sampleGreatCircleArc(Math.PI / 2, 0, -Math.PI), tone: 'neg' as const },
 ];
 const DIAGONAL_CIRCLES = DIAGONAL_MERIDIANS.map((angle) => sampleGreatCircle(angle, 128));
 const RING_SAMPLES = MAGNITUDE_RINGS.map((m) => ({
@@ -362,11 +376,26 @@ function MapChart({
   dimY: Dimension;
 }) {
   const grid = useMemo(() => {
-    const axisRays = AXIS_RAYS.map((ray) => ({
-      key: ray.key,
-      tone: ray.tone,
-      d: buildProjectedPath(ray.points, camera, metrics, false),
-    }));
+    const axisRays = AXIS_RAYS.map((ray) => {
+      const points = ray.points;
+      const lastIndex = points.length - 1;
+      const bands: { key: string; d: string; stroke: string }[] = [];
+      for (let band = 0; band < AXIS_GRADIENT_BANDS; band += 1) {
+        const startIndex = Math.floor((band * lastIndex) / AXIS_GRADIENT_BANDS);
+        const endIndex = Math.floor(((band + 1) * lastIndex) / AXIS_GRADIENT_BANDS);
+        const slice = points.slice(startIndex, endIndex + 1);
+        if (slice.length < 2) continue;
+        const d = buildProjectedPath(slice, camera, metrics, false);
+        if (!d) continue;
+        const fraction = (band + 0.5) / AXIS_GRADIENT_BANDS;
+        bands.push({
+          key: `${ray.key}-${band}`,
+          d,
+          stroke: axisStroke(ray.tone, fraction),
+        });
+      }
+      return bands;
+    });
     const diagonals = DIAGONAL_CIRCLES.map((pts, index) => ({
       key: `diag-${index}`,
       d: buildProjectedPath(pts, camera, metrics, true),
@@ -432,15 +461,18 @@ function MapChart({
             strokeDasharray={ring.equator ? undefined : '3 5'}
           />
         ))}
-        {grid.axisRays.map((ray) => (
-          <path
-            key={ray.key}
-            d={ray.d}
-            fill="none"
-            stroke={ray.tone === 'pos' ? AXIS_POS_LINE : AXIS_NEG_LINE}
-            strokeWidth={1.7}
-          />
-        ))}
+        {grid.axisRays.map((bands) =>
+          bands.map((band) => (
+            <path
+              key={band.key}
+              d={band.d}
+              fill="none"
+              stroke={band.stroke}
+              strokeWidth={1.8}
+              strokeLinecap="round"
+            />
+          )),
+        )}
       </g>
 
       {grid.origin.visible && inScreen(grid.origin.x, grid.origin.y) && (
