@@ -1645,6 +1645,37 @@ body.is-dragging * {
   line-height: 1.55;
 }
 
+.legend-density {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 9px;
+  margin-top: 4px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #6c8a7f 0%, #b0cfc3 55%, #f2e0c0 100%);
+  box-shadow: 0 0 6px rgba(208, 228, 216, 0.18);
+}
+
+.legend-anchor-small {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  margin: 5px 7px 0 7px;
+  border-radius: 50%;
+  border: 1px solid #c5d3cc;
+  box-shadow: 0 0 0 2px rgba(197, 210, 203, 0.16);
+}
+
+.pixel-field {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: block;
+  pointer-events: none;
+  image-rendering: pixelated;
+}
+
 .formula-details {
   margin-bottom: 14px;
   border: 1px solid rgba(190, 204, 197, 0.12);

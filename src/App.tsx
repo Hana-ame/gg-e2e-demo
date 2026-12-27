@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -790,6 +791,120 @@ function MapChart({
   );
 }
 
+const PIXEL_CELL = 2;
+
+/** Pixel/density field: every visible card is one pixel; overlap depth brightens the cell. */
+function PixelFieldCanvas({
+  projection,
+  metrics,
+}: {
+  projection: { xs: Float64Array; ys: Float64Array; flags: Uint8Array };
+  metrics: ViewportMetrics;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const bufferRef = useRef<{
+    counts: Int32Array;
+    touched: Int32Array;
+    touchedCount: number;
+    cols: number;
+    rows: number;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const deviceW = Math.max(1, Math.round(metrics.width * dpr));
+    const deviceH = Math.max(1, Math.round(metrics.height * dpr));
+    if (canvas.width !== deviceW) canvas.width = deviceW;
+    if (canvas.height !== deviceH) canvas.height = deviceH;
+    const ctx = canvas.getContext('2d', { alpha: true });
+    if (!ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, deviceW, deviceH);
+
+    const cols = Math.ceil(metrics.width / PIXEL_CELL);
+    const rows = Math.ceil(metrics.height / PIXEL_CELL);
+    const total = cols * rows;
+    let buffer = bufferRef.current;
+    if (!buffer || buffer.counts.length < total) {
+      buffer = {
+        counts: new Int32Array(total),
+        touched: new Int32Array(total),
+        touchedCount: 0,
+        cols,
+        rows,
+      };
+      bufferRef.current = buffer;
+    }
+    if (buffer.cols !== cols || buffer.rows !== rows) {
+      buffer.counts.fill(0);
+      buffer.touchedCount = 0;
+      buffer.cols = cols;
+      buffer.rows = rows;
+    }
+    const counts = buffer.counts;
+    const touched = buffer.touched;
+    for (let t = 0; t < buffer.touchedCount; t += 1) counts[touched[t]] = 0;
+    buffer.touchedCount = 0;
+
+    const { xs, ys, flags } = projection;
+    const n = xs.length;
+    const width = metrics.width;
+    const height = metrics.height;
+    for (let i = 0; i < n; i += 1) {
+      if ((flags[i] & 1) === 0) continue;
+      const x = xs[i];
+      const y = ys[i];
+      if (x < 0 || x >= width || y < 0 || y >= height) continue;
+      const col = Math.floor(x / PIXEL_CELL);
+      const row = Math.floor(y / PIXEL_CELL);
+      if (col < 0 || col >= cols || row < 0 || row >= rows) continue;
+      const idx = row * cols + col;
+      if (counts[idx] === 0) touched[buffer.touchedCount++] = idx;
+      counts[idx] += 1;
+    }
+
+    ctx.scale(dpr, dpr);
+    const logMax = Math.log(80);
+    for (let t = 0; t < buffer.touchedCount; t += 1) {
+      const idx = touched[t];
+      const count = counts[idx];
+      const col = idx % cols;
+      const row = (idx / cols) | 0;
+      const depth = Math.min(1, Math.log(count) / logMax);
+      // Low density: muted teal. High overlap: deeper/warmer and slightly larger.
+      let r: number;
+      let g: number;
+      let b: number;
+      if (depth < 0.55) {
+        const k = depth / 0.55;
+        r = Math.round(108 + (176 - 108) * k);
+        g = Math.round(138 + (207 - 138) * k);
+        b = Math.round(127 + (195 - 127) * k);
+      } else {
+        const k = (depth - 0.55) / 0.45;
+        r = Math.round(176 + (242 - 176) * k);
+        g = Math.round(207 + (224 - 207) * k);
+        b = Math.round(195 + (192 - 195) * k);
+      }
+      const alpha = 0.55 + depth * 0.42;
+      ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+      const size = count >= 24 ? PIXEL_CELL + 1 : PIXEL_CELL;
+      ctx.fillRect(col * PIXEL_CELL, row * PIXEL_CELL, size, size);
+    }
+  }, [projection, metrics]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="pixel-field"
+      style={{ width: metrics.width, height: metrics.height }}
+      aria-hidden="true"
+    />
+  );
+}
+
 function TextMarkerView({
   text,
   point,
@@ -1554,15 +1669,19 @@ export default function App() {
     return lines;
   }, [labelLayout]);
 
-  const stopDragListeners = (move: (event: PointerEvent) => void, up: () => void, cameraDrag = false) => {
-    const cleanup = () => {
+  const stopDragListeners = (
+    move: (event: PointerEvent) => void,
+    up: (event?: PointerEvent) => void,
+    cameraDrag = false,
+  ) => {
+    const cleanup = (event?: Event) => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', cleanup);
       window.removeEventListener('pointercancel', cleanup);
       document.body.classList.remove('is-dragging');
       setMovingCanvas(false);
       setCameraMoving(false);
-      up();
+      up(event instanceof PointerEvent ? event : undefined);
     };
     setMovingCanvas(true);
     setCameraMoving(cameraDrag);
@@ -1606,8 +1725,54 @@ export default function App() {
           setCamera((current) => rotateCameraByDrag(current, dx, dy, metrics.baseScale));
         }
       },
-      () => {
-        if (!moved) {
+      (upEvent) => {
+        if (!moved && upEvent) {
+          const pos = clientToCanvas(upEvent.clientX, upEvent.clientY);
+          let bestIndex = -1;
+          let bestD2 = 15 * 15;
+          const { xs, ys, flags } = projection;
+          for (let i = 0; i < xs.length; i += 1) {
+            if ((flags[i] & 1) === 0) continue;
+            const dx = xs[i] - pos.x;
+            const dy = ys[i] - pos.y;
+            const d2 = dx * dx + dy * dy;
+            if (d2 <= bestD2) {
+              bestD2 = d2;
+              bestIndex = i;
+            }
+          }
+          if (bestIndex >= 0) {
+            const textId = state.texts[bestIndex].id;
+            const hitCluster = visibleClusters.find((cluster) => cluster.ids.includes(textId));
+            if (hitCluster) {
+              if (hitCluster.ids.length === 1) {
+                setSelectedClusterIds(null);
+                setSelection({ kind: 'text', id: textId });
+              } else {
+                setSelection(null);
+                setSelectedClusterIds(hitCluster.ids);
+              }
+              setHoverTextId(null);
+              return;
+            }
+          }
+          let bestCluster: (typeof visibleClusters)[number] | null = null;
+          let bestClusterD2 = 22 * 22;
+          for (const cluster of visibleClusters) {
+            const dx = cluster.x - pos.x;
+            const dy = cluster.y - pos.y;
+            const d2 = dx * dx + dy * dy;
+            if (d2 < bestClusterD2) {
+              bestClusterD2 = d2;
+              bestCluster = cluster;
+            }
+          }
+          if (bestCluster && bestCluster.ids.length > 1) {
+            setSelection(null);
+            setSelectedClusterIds(bestCluster.ids);
+            setHoverTextId(null);
+            return;
+          }
           setSelection(null);
           setSelectedClusterIds(null);
         }
@@ -1935,6 +2100,7 @@ export default function App() {
         onWheel={handleWheel}
       >
         <MapChart camera={camera} metrics={metrics} dimX={axisDimX} dimY={axisDimY} />
+        <PixelFieldCanvas projection={projection} metrics={metrics} />
 
         <svg
           className="leader-svg"
@@ -1979,6 +2145,9 @@ export default function App() {
           const clusterIsOpen =
             selectedClusterIds !== null &&
             cluster.ids.includes(selectedClusterIds[0]);
+          // Ordinary folds are drawn as pixels on the canvas; only show a DOM
+          // marker when this fold is selected/open so labels and count stay light.
+          if (!selectedInCluster && !clusterIsOpen) return null;
           return (
             <ClusterMarkerView
               key={cluster.key}
@@ -2095,17 +2264,21 @@ export default function App() {
       <div className="canvas-legend" aria-label="画布图例">
         <div className="canvas-legend-title">怎么看这张图</div>
         <div className="canvas-legend-row">
-          <span className="legend-badge">N</span>
-          <span>数字圆点 = 屏幕太挤被折叠的卡片数，<b>不代表主题相关</b>；点击展开</span>
+          <span className="legend-density" />
+          <span>每个像素点 = 一张卡片；<b>越亮越厚 = 叠在这里的卡片越多</b></span>
         </div>
         <div className="canvas-legend-row">
           <span className="legend-dot" />
-          <span>放大或换 X / Y 维度会散开；单张卡片才显示标题</span>
+          <span>点击像素点 = 展开该处折叠的卡片列表（视觉合并，不是主题分类）</span>
+        </div>
+        <div className="canvas-legend-row">
+          <span className="legend-anchor-small" />
+          <span>小锚点 = 访问锚点（agent 召回位置）；滚轮放大可看单张标题</span>
         </div>
       </div>
 
       <div className="canvas-hint">
-        拖空白处旋转 · 滚轮缩放 · 点数字圆点展开折叠
+        拖空白处旋转 · 滚轮缩放 · 点击像素点展开折叠
       </div>
 
       <div className="rotate-controls" role="group" aria-label="缓慢旋转">
@@ -2267,15 +2440,15 @@ export default function App() {
 
             <div className="legend-card">
               <div className="legend-row">
+                <span className="legend-density" />
+                <span>每个像素点 = 一张知识卡片；颜色越亮越暖、像素稍厚，表示叠在这里的卡片越多</span>
+              </div>
+              <div className="legend-row">
                 <span className="legend-dot" />
-                <span>圆点 = 一张知识卡片；放大后显示标题和两个维度值</span>
+                <span>点击像素点 = 展开该处折叠的卡片列表；只是屏幕拥挤合并，不是语义分类</span>
               </div>
               <div className="legend-row">
-                <span className="legend-badge">N</span>
-                <span>带数字的圆点 = 屏幕太挤，折叠了 N 张卡片；只是视觉合并，不是语义分类</span>
-              </div>
-              <div className="legend-row">
-                <span className="legend-anchor" />
+                <span className="legend-anchor-small" />
                 <span>小锚点 = 访问锚点（agent 的召回位置）</span>
               </div>
             </div>
@@ -2421,7 +2594,7 @@ export default function App() {
                 <b>滚轮</b>：放大局部；被折叠的卡片会散开，单张卡片显示标题。
               </div>
               <div className="hint-line">
-                <b>点数字圆点</b>：展开这批因屏幕拥挤而被折叠的卡片列表。
+                <b>点像素点</b>：展开该处因屏幕拥挤而被折叠的卡片列表。
               </div>
               <div className="hint-line">
                 <b>访问锚点</b>：agent 的召回位置，用小球形锚点标记。
