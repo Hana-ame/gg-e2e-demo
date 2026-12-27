@@ -29,6 +29,7 @@ import {
 import { diffCanvasState, hasCanvasDiff } from './sync';
 import {
   addDimensionToState,
+  BACK_POLE_CLIP_Z,
   BASE_FOCAL_SCALE,
   CARD_SUMMARY_MAX_LENGTH,
   cameraLookingAt,
@@ -218,6 +219,16 @@ function isWithinMarkerBounds(x: number, y: number, metrics: ViewportMetrics): b
 function clampNum(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
+
+type FrozenCluster = {
+  key: string;
+  ids: string[];
+  atInfinity: boolean;
+  singleIndex: number;
+  cx: number;
+  cy: number;
+  cz: number;
+};
 
 type FastClusters = {
   count: number;
@@ -980,6 +991,10 @@ export default function App() {
   const [camera, setCamera] = useState<Camera>(() => createInitialCamera());
   const [rotationDirection, setRotationDirection] = useState<RotationDirection | null>(null);
   const [movingCanvas, setMovingCanvas] = useState(false);
+  const [cameraMoving, setCameraMoving] = useState(false);
+  const [wheelMoving, setWheelMoving] = useState(false);
+  const frozenClustersRef = useRef<FrozenCluster[] | null>(null);
+  const wheelTimerRef = useRef<number | null>(null);
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1440,
     height: typeof window !== 'undefined' ? window.innerHeight : 900,
@@ -1192,16 +1207,32 @@ export default function App() {
     const n = state.texts.length;
     const as = new Float64Array(n);
     const bs = new Float64Array(n);
+    const sx = new Float64Array(n);
+    const sy = new Float64Array(n);
+    const sz = new Float64Array(n);
     const dx = state.view.dimX;
     const dy = state.view.dimY;
     for (let i = 0; i < n; i += 1) {
       const values = state.texts[i].values;
-      const a = values[dx];
-      const b = values[dy];
-      as[i] = Number.isFinite(a) ? a : 0;
-      bs[i] = Number.isFinite(b) ? b : 0;
+      const rawA = values[dx];
+      const rawB = values[dy];
+      const a = Number.isFinite(rawA) ? rawA : 0;
+      const b = Number.isFinite(rawB) ? rawB : 0;
+      as[i] = a;
+      bs[i] = b;
+      const r2 = a * a + b * b;
+      if (r2 < 1e-24) {
+        sx[i] = 0;
+        sy[i] = 0;
+        sz[i] = 1;
+      } else {
+        const denom = 1 + r2;
+        sx[i] = (2 * a) / denom;
+        sy[i] = (2 * b) / denom;
+        sz[i] = (1 - r2) / denom;
+      }
     }
-    return { as, bs };
+    return { as, bs, sx, sy, sz };
   }, [state.texts, state.view.dimX, state.view.dimY]);
 
   const projection = useMemo(
@@ -1221,6 +1252,47 @@ export default function App() {
   const clusterView = useMemo(() => {
     const n = state.texts.length;
     const { xs, ys, flags } = projection;
+    const cameraIsMoving = cameraMoving || wheelMoving || rotationDirection !== null;
+    const frozen = frozenClustersRef.current;
+    if (cameraIsMoving && frozen) {
+      const byId = new Map<string, { text: TextItem; point: MarkerPointView }>();
+      const clusters: {
+        key: string;
+        x: number;
+        y: number;
+        ids: string[];
+        atInfinity: boolean;
+      }[] = [];
+      for (const item of frozen) {
+        const screen = projectSphereToScreen({ x: item.cx, y: item.cy, z: item.cz }, camera, metrics);
+        // Keep front-hemisphere markers in the DOM while they glide past the
+        // viewport edge (the canvas clips them); only hide once they cross the
+        // clipped back pole so nothing pops at the margin mid-drag.
+        if (screen.rotated.z >= BACK_POLE_CLIP_Z) continue;
+        if (item.singleIndex >= 0) {
+          const idx = item.singleIndex;
+          byId.set(item.ids[0], {
+            text: state.texts[idx],
+            point: {
+              a: axisValues.as[idx],
+              b: axisValues.bs[idx],
+              x: screen.x,
+              y: screen.y,
+              visible: true,
+              atInfinity: item.atInfinity,
+            },
+          });
+        }
+        clusters.push({
+          key: item.key,
+          x: screen.x,
+          y: screen.y,
+          ids: item.ids,
+          atInfinity: item.atInfinity,
+        });
+      }
+      return { byId, clusters };
+    }
     let inBounds = 0;
     for (let i = 0; i < n; i += 1) {
       if (
@@ -1280,15 +1352,44 @@ export default function App() {
       clusters[k] = { key, x, y, ids, atInfinity };
     }
 
+    // Snapshot cluster membership and the anchor sphere point of each cluster;
+    // while the camera moves we project these fixed anchors so cluster markers
+    // glide with the sphere instead of re-shuffling every frame.
+    const snap: FrozenCluster[] = new Array(built.count);
+    for (let k = 0; k < built.count; k += 1) {
+      const idx = built.firstIndex[k];
+      snap[k] = {
+        key: clusters[k].key,
+        ids: clusters[k].ids,
+        atInfinity: clusters[k].atInfinity,
+        singleIndex: clusters[k].ids.length === 1 ? idx : -1,
+        cx: axisValues.sx[idx],
+        cy: axisValues.sy[idx],
+        cz: axisValues.sz[idx],
+      };
+    }
+    frozenClustersRef.current = snap;
+
     return { byId, clusters };
-  }, [projection, state.texts, axisValues, metrics]);
+  }, [
+    projection,
+    state.texts,
+    axisValues,
+    metrics,
+    camera,
+    cameraMoving,
+    wheelMoving,
+    rotationDirection,
+  ]);
 
   const visibleClusters = useMemo(
     () =>
-      clusterView.clusters.filter((cluster) =>
-        isWithinMarkerBounds(cluster.x, cluster.y, metrics),
-      ),
-    [clusterView.clusters, metrics],
+      cameraMoving || wheelMoving || rotationDirection !== null
+        ? clusterView.clusters
+        : clusterView.clusters.filter((cluster) =>
+            isWithinMarkerBounds(cluster.x, cluster.y, metrics),
+          ),
+    [clusterView.clusters, metrics, cameraMoving, wheelMoving, rotationDirection],
   );
 
   const visibleAgents = useMemo(
@@ -1328,7 +1429,7 @@ export default function App() {
   const labelLayout = useMemo(() => {
     // Hide map labels while the sphere is moving so they never bounce between
     // collision candidates mid-drag; they reappear in stable spots on release.
-    if (movingCanvas || rotationDirection !== null) {
+    if (movingCanvas || wheelMoving || rotationDirection !== null) {
       return {
         placements: new Map<string, LabelOffset>(),
         items: [] as LabelItem[],
@@ -1426,6 +1527,7 @@ export default function App() {
     hoverTextId,
     selectedClusterIds,
     movingCanvas,
+    wheelMoving,
     rotationDirection,
   ]);
 
@@ -1445,16 +1547,18 @@ export default function App() {
     return lines;
   }, [labelLayout]);
 
-  const stopDragListeners = (move: (event: PointerEvent) => void, up: () => void) => {
+  const stopDragListeners = (move: (event: PointerEvent) => void, up: () => void, cameraDrag = false) => {
     const cleanup = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', cleanup);
       window.removeEventListener('pointercancel', cleanup);
       document.body.classList.remove('is-dragging');
       setMovingCanvas(false);
+      setCameraMoving(false);
       up();
     };
     setMovingCanvas(true);
+    setCameraMoving(cameraDrag);
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', cleanup);
     window.addEventListener('pointercancel', cleanup);
@@ -1501,12 +1605,19 @@ export default function App() {
           setSelectedClusterIds(null);
         }
       },
+      true,
     );
   };
 
   const handleWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
     event.preventDefault();
     const factor = Math.exp(-event.deltaY * 0.0012);
+    setWheelMoving(true);
+    if (wheelTimerRef.current !== null) window.clearTimeout(wheelTimerRef.current);
+    wheelTimerRef.current = window.setTimeout(() => {
+      wheelTimerRef.current = null;
+      setWheelMoving(false);
+    }, 160);
     setCamera((current) => ({
       ...current,
       zoom: clampZoom(current.zoom * factor),
