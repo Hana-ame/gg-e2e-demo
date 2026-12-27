@@ -99,7 +99,7 @@ export const SPHERE_SCALE = 1;
 export const BASE_FOCAL_SCALE = 400;
 export const INITIAL_ZOOM = 0.55;
 export const MIN_ZOOM = 0.25;
-export const MAX_ZOOM = 8;
+export const MAX_ZOOM = 32;
 export const MAX_COORDINATE = 100000;
 export const BACK_POLE_CLIP_Z = 0.985;
 
@@ -272,6 +272,69 @@ export function rotateCameraByScreenRotation(camera: Camera, clockwiseRad: numbe
   return {
     ...camera,
     q: normalizeQuat(mulQuat(deltaQ, camera.q)),
+  };
+}
+
+/**
+ * Zoom the stereographic map around a screen point. The world/screen point
+ * under (screenX, screenY) stays pinned while everything else scales around it.
+ */
+export function zoomCameraAtScreen(
+  camera: Camera,
+  targetZoom: number,
+  screenX: number,
+  screenY: number,
+  metrics: ViewportMetrics,
+): Camera {
+  const zoom = clampZoom(targetZoom);
+  if (!Number.isFinite(screenX) || !Number.isFinite(screenY)) {
+    return { ...camera, zoom };
+  }
+  const oldFocal = metrics.baseScale * camera.zoom;
+  const newFocal = metrics.baseScale * zoom;
+  if (oldFocal <= 0 || newFocal <= 0) return { ...camera, zoom };
+
+  const rotatedAt = (focal: number): Vec3 => {
+    const px = (screenX - metrics.cx) / focal;
+    const py = -(screenY - metrics.cy) / focal;
+    const rho2 = px * px + py * py;
+    const denom = 1 + rho2;
+    return {
+      x: (2 * px) / denom,
+      y: (2 * py) / denom,
+      z: (rho2 - 1) / denom,
+    };
+  };
+
+  const oldRotated = rotatedAt(oldFocal);
+  const newRotated = rotatedAt(newFocal);
+  const alignment = clamp(dotVec3(oldRotated, newRotated), -1, 1);
+  if (alignment > 1 - 1e-12) return { ...camera, zoom };
+
+  let delta: Quat;
+  if (alignment < -1 + 1e-9) {
+    const ref = Math.abs(oldRotated.x) < 0.9 ? { x: 1, y: 0, z: 0 } : { x: 0, y: 1, z: 0 };
+    const axis = {
+      x: oldRotated.y * ref.z - oldRotated.z * ref.y,
+      y: oldRotated.z * ref.x - oldRotated.x * ref.z,
+      z: oldRotated.x * ref.y - oldRotated.y * ref.x,
+    };
+    const axisLen = Math.hypot(axis.x, axis.y, axis.z);
+    delta = axisLen < 1e-12
+      ? { ...IDENTITY_QUAT }
+      : { w: 0, x: axis.x / axisLen, y: axis.y / axisLen, z: axis.z / axisLen };
+  } else {
+    delta = normalizeQuat({
+      w: 1 + alignment,
+      x: oldRotated.y * newRotated.z - oldRotated.z * newRotated.y,
+      y: oldRotated.z * newRotated.x - oldRotated.x * newRotated.z,
+      z: oldRotated.x * newRotated.y - oldRotated.y * newRotated.x,
+    });
+  }
+
+  return {
+    q: normalizeQuat(mulQuat(delta, camera.q)),
+    zoom,
   };
 }
 

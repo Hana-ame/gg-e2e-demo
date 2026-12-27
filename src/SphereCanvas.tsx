@@ -17,6 +17,7 @@ import {
   projectSphereToScreen,
   rotateCameraByDrag,
   rotateCameraByScreenRotation,
+  zoomCameraAtScreen,
   type AgentAnchor,
   type Camera,
   type Dimension,
@@ -451,6 +452,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
   const pendingPanDxRef = useRef(0);
   const pendingPanDyRef = useRef(0);
   const pendingWheelDeltaRef = useRef(0);
+  const pendingWheelPosRef = useRef<{ x: number; y: number } | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const needsDrawRef = useRef(false);
 
@@ -568,27 +570,31 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
     const infinity = projectSphereToScreen(INFINITY_POLE, camera, metrics);
     if (infinity.visible && inScreen(infinity.x, infinity.y)) {
       const infCount = buf.infinityIndices.length;
+      const infText = infCount.toLocaleString();
+      const badgeRadius = infCount > 0 ? Math.max(11, Math.min(22, 8 + infText.length * 2.4)) : 6;
       ctx.strokeStyle = 'rgba(222, 234, 228, 0.62)';
       ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.arc(infinity.x, infinity.y, infCount > 0 ? 11 : 6, 0, Math.PI * 2);
+      ctx.arc(infinity.x, infinity.y, badgeRadius, 0, Math.PI * 2);
       ctx.stroke();
       if (infCount > 0) {
         ctx.fillStyle = 'rgba(25, 33, 31, 0.9)';
         ctx.fill();
-        ctx.font = '600 10.5px ui-sans-serif, -apple-system, sans-serif';
+        ctx.font = infCount > 999
+          ? '600 8px ui-sans-serif, -apple-system, sans-serif'
+          : '600 10.5px ui-sans-serif, -apple-system, sans-serif';
         ctx.fillStyle = '#e8f0ec';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(infCount > 999 ? '999+' : String(infCount), infinity.x, infinity.y + 0.5);
+        ctx.fillText(infText, infinity.x, infinity.y + 0.5);
       }
       ctx.font = '600 14.5px ui-sans-serif, -apple-system, "Microsoft YaHei", sans-serif';
       ctx.fillStyle = 'rgba(220, 232, 226, 0.82)';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillText(
-        infCount > 0 ? `∞ (0, 0) · ${infCount} 篇` : '∞ (0, 0)',
-        infinity.x + (infCount > 0 ? 16 : 12),
+        infCount > 0 ? `∞ (0, 0) · ${infText} 篇` : '∞ (0, 0)',
+        infinity.x + (infCount > 0 ? badgeRadius + 5 : 12),
         infinity.y,
       );
     }
@@ -630,13 +636,19 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
 
     // 2. Project & Draw Knowledge Card Pixel Point Cloud (LOD)
     const { screenX, screenY, visFlags, colorIdx, isIndex } = buf;
+    // Mosaic scale: tiles grow with zoom so zooming keeps the field filled
+    // instead of scattering fixed-size dots across an empty canvas.
+    const zoomScale = Math.max(0.25, camera.zoom / DETAIL_ZOOM_THRESHOLD);
     if (!useFineLod) {
       // Coarse LOD: project only stratified sample (<= 2,600 points), < 0.8ms!
       const coarse = buf.coarseIndices;
       projectIndicesInPlace(buf, coarse, camera, metrics);
-      const dotSize = camera.zoom < 0.7 ? 2.4 : 3;
+      // Each sampled point stands in for count / sample points, so draw it
+      // as a larger mosaic block whose side also scales with zoom.
+      const sampleRatio = Math.sqrt(Math.max(1, buf.count / Math.max(1, coarse.length)));
+      const dotSize = Math.max(1.6, 3.2 * zoomScale * sampleRatio);
       const half = dotSize * 0.5;
-      ctx.globalAlpha = buf.count > COARSE_MAX_POINTS ? 0.68 : 0.86;
+      ctx.globalAlpha = buf.count > COARSE_MAX_POINTS ? 0.62 : 0.86;
       for (let c = 0; c < PIXEL_COLORS.length; c += 1) {
         ctx.fillStyle = PIXEL_COLORS[c];
         for (let k = 0; k < coarse.length; k += 1) {
@@ -648,7 +660,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
       // Draw index cards slightly brighter on top
       ctx.globalAlpha = 0.92;
       ctx.fillStyle = INDEX_CARD_COLOR;
-      const idxSize = dotSize + 1.2;
+      const idxSize = dotSize + Math.max(1, dotSize * 0.22);
       const idxHalf = idxSize * 0.5;
       for (let k = 0; k < coarse.length; k += 1) {
         const idx = coarse[k];
@@ -703,20 +715,28 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
         if (cnt === 1) {
           ctx.fillStyle = isIdxCard ? INDEX_CARD_COLOR : PIXEL_COLORS[colorIdx[idx]];
           ctx.globalAlpha = isIdxCard ? 0.96 : 0.84;
-          const sz = isIdxCard ? 4.4 : 3.2;
+          const sz = (isIdxCard ? 4.4 : 3.2) * zoomScale;
           ctx.fillRect(x - sz * 0.5, y - sz * 0.5, sz, sz);
         } else if (cnt <= 5) {
           ctx.fillStyle = isIdxCard ? INDEX_CARD_COLOR : PIXEL_COLORS[colorIdx[idx]];
           ctx.globalAlpha = 0.94;
-          ctx.fillRect(x - 2.2, y - 2.2, 4.4, 4.4);
+          const sz = 4.4 * zoomScale;
+          ctx.fillRect(x - sz * 0.5, y - sz * 0.5, sz, sz);
         } else {
           ctx.fillStyle = isIdxCard ? '#f0d8a8' : '#dce8e2';
           ctx.globalAlpha = 0.28;
           ctx.beginPath();
-          ctx.arc(x, y, Math.min(7.5, 3.2 + Math.log2(cnt) * 0.85), 0, Math.PI * 2);
+          ctx.arc(
+            x,
+            y,
+            Math.min(7.5, 3.2 + Math.log2(cnt) * 0.85) * zoomScale,
+            0,
+            Math.PI * 2,
+          );
           ctx.fill();
           ctx.globalAlpha = 0.95;
-          ctx.fillRect(x - 2.4, y - 2.4, 4.8, 4.8);
+          const sz = 4.8 * zoomScale;
+          ctx.fillRect(x - sz * 0.5, y - sz * 0.5, sz, sz);
         }
       }
       ctx.globalAlpha = 1;
@@ -945,15 +965,16 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
         cameraVersionRef.current += 1;
       }
 
-      // Apply coalesced wheel zoom
+      // Apply coalesced wheel zoom (anchored at the latest cursor position)
       if (pendingWheelDeltaRef.current !== 0) {
         const delta = pendingWheelDeltaRef.current;
         pendingWheelDeltaRef.current = 0;
         const factor = Math.exp(-delta * 0.0012);
-        cameraRef.current = {
-          ...cameraRef.current,
-          zoom: clampZoom(cameraRef.current.zoom * factor),
-        };
+        const nextZoom = cameraRef.current.zoom * factor;
+        const pos = pendingWheelPosRef.current;
+        cameraRef.current = pos
+          ? zoomCameraAtScreen(cameraRef.current, nextZoom, pos.x, pos.y, p.metrics)
+          : { ...cameraRef.current, zoom: clampZoom(nextZoom) };
         cameraVersionRef.current += 1;
       }
 
@@ -1077,7 +1098,9 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
 
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
+      const pos = clientToLocal(event.clientX, event.clientY);
       pendingWheelDeltaRef.current += event.deltaY;
+      pendingWheelPosRef.current = pos;
       wheelMovingRef.current = true;
       if (wheelTimerRef.current !== null) window.clearTimeout(wheelTimerRef.current);
       wheelTimerRef.current = window.setTimeout(() => {

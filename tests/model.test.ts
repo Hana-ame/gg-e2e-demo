@@ -19,6 +19,7 @@ import {
   rotateCameraByScreenRotation,
   roundValue,
   sphereToPair,
+  zoomCameraAtScreen,
   type ViewportMetrics,
 } from '../src/model.ts';
 
@@ -115,6 +116,19 @@ test('forward and inverse projection round-trip under default and rotated camera
       assert.ok(Math.abs(recovered.b - b) < 0.01, `b mismatch for (${a}, ${b}): got ${recovered.b}`);
     }
   }
+});
+
+test('zoomCameraAtScreen keeps the world point under the cursor in place', () => {
+  const cam = createInitialCamera();
+  const cursor = { x: TEST_METRICS.cx + 110, y: TEST_METRICS.cy - 65 };
+  const world = inversePair(cursor.x, cursor.y, cam, TEST_METRICS);
+  const zoomed = zoomCameraAtScreen(cam, 2.5, cursor.x, cursor.y, TEST_METRICS);
+
+  assert.equal(zoomed.zoom, 2.5);
+  const projected = projectPair(world.a, world.b, zoomed, TEST_METRICS);
+  assert.ok(projected.visible);
+  assert.ok(Math.abs(projected.x - cursor.x) < 2, `x drift: ${projected.x - cursor.x}`);
+  assert.ok(Math.abs(projected.y - cursor.y) < 2, `y drift: ${projected.y - cursor.y}`);
 });
 
 test('dragging directly onto visible ∞ pole recovers exactly zero', () => {
