@@ -304,6 +304,23 @@ function sampleGreatCircle(azimuth: number, steps = 144): Vec3[] {
   return pts;
 }
 
+function sampleGreatCircleArc(azimuth: number, start: number, end: number, steps = 96): Vec3[] {
+  const cosA = Math.cos(azimuth);
+  const sinA = Math.sin(azimuth);
+  const pts: Vec3[] = [];
+  for (let i = 0; i <= steps; i += 1) {
+    const t = start + ((end - start) * i) / steps;
+    const s = Math.sin(t);
+    pts.push({ x: s * cosA, y: s * sinA, z: -Math.cos(t) });
+  }
+  return pts;
+}
+
+const AXIS_POS_LINE = 'rgba(142, 193, 172, 0.66)';
+const AXIS_NEG_LINE = 'rgba(208, 163, 155, 0.64)';
+const AXIS_POS_LABEL = '#a5d1be';
+const AXIS_NEG_LABEL = '#dcb3aa';
+
 function sampleMagnitudeRing(magnitude: number, steps = 120): Vec3[] {
   const r2 = magnitude * magnitude;
   const denom = 1 + r2;
@@ -317,8 +334,12 @@ function sampleMagnitudeRing(magnitude: number, steps = 120): Vec3[] {
   return pts;
 }
 
-const AXIS_X_CIRCLE = sampleGreatCircle(0, 160);
-const AXIS_Y_CIRCLE = sampleGreatCircle(Math.PI / 2, 160);
+const AXIS_RAYS = [
+  { key: 'x-pos', points: sampleGreatCircleArc(0, 0, Math.PI), tone: 'pos' as const },
+  { key: 'x-neg', points: sampleGreatCircleArc(0, -Math.PI, 0), tone: 'neg' as const },
+  { key: 'y-pos', points: sampleGreatCircleArc(Math.PI / 2, 0, Math.PI), tone: 'pos' as const },
+  { key: 'y-neg', points: sampleGreatCircleArc(Math.PI / 2, -Math.PI, 0), tone: 'neg' as const },
+];
 const DIAGONAL_CIRCLES = DIAGONAL_MERIDIANS.map((angle) => sampleGreatCircle(angle, 128));
 const RING_SAMPLES = MAGNITUDE_RINGS.map((m) => ({
   m,
@@ -341,8 +362,11 @@ function MapChart({
   dimY: Dimension;
 }) {
   const grid = useMemo(() => {
-    const axisXPath = buildProjectedPath(AXIS_X_CIRCLE, camera, metrics, true);
-    const axisYPath = buildProjectedPath(AXIS_Y_CIRCLE, camera, metrics, true);
+    const axisRays = AXIS_RAYS.map((ray) => ({
+      key: ray.key,
+      tone: ray.tone,
+      d: buildProjectedPath(ray.points, camera, metrics, false),
+    }));
     const diagonals = DIAGONAL_CIRCLES.map((pts, index) => ({
       key: `diag-${index}`,
       d: buildProjectedPath(pts, camera, metrics, true),
@@ -358,10 +382,10 @@ function MapChart({
     const infinity = projectSphereToScreen(INFINITY_POLE, camera, metrics);
 
     const axisLabels = [
-      { key: 'px', label: `+${dimX.name} (1)`, ...projectSphereToScreen(pairToSphere(1, 0), camera, metrics) },
-      { key: 'nx', label: `−${dimX.name} (-1)`, ...projectSphereToScreen(pairToSphere(-1, 0), camera, metrics) },
-      { key: 'py', label: `+${dimY.name} (1)`, ...projectSphereToScreen(pairToSphere(0, 1), camera, metrics) },
-      { key: 'ny', label: `−${dimY.name} (-1)`, ...projectSphereToScreen(pairToSphere(0, -1), camera, metrics) },
+      { key: 'px', label: `+${dimX.name} (1)`, tone: 'pos' as const, ...projectSphereToScreen(pairToSphere(1, 0), camera, metrics) },
+      { key: 'nx', label: `−${dimX.name} (-1)`, tone: 'neg' as const, ...projectSphereToScreen(pairToSphere(-1, 0), camera, metrics) },
+      { key: 'py', label: `+${dimY.name} (1)`, tone: 'pos' as const, ...projectSphereToScreen(pairToSphere(0, 1), camera, metrics) },
+      { key: 'ny', label: `−${dimY.name} (-1)`, tone: 'neg' as const, ...projectSphereToScreen(pairToSphere(0, -1), camera, metrics) },
     ];
 
     const ringTicks = [0.5, 2].map((m) => ({
@@ -370,7 +394,7 @@ function MapChart({
       ...projectSphereToScreen(pairToSphere(m, 0), camera, metrics),
     }));
 
-    return { axisXPath, axisYPath, diagonals, rings, origin, infinity, axisLabels, ringTicks };
+    return { axisRays, diagonals, rings, origin, infinity, axisLabels, ringTicks };
   }, [camera, metrics, dimX.name, dimY.name]);
 
   const inScreen = (x: number, y: number) =>
@@ -408,18 +432,15 @@ function MapChart({
             strokeDasharray={ring.equator ? undefined : '3 5'}
           />
         ))}
-        <path
-          d={grid.axisXPath}
-          fill="none"
-          stroke="rgba(214, 228, 221, 0.3)"
-          strokeWidth={1.15}
-        />
-        <path
-          d={grid.axisYPath}
-          fill="none"
-          stroke="rgba(214, 228, 221, 0.3)"
-          strokeWidth={1.15}
-        />
+        {grid.axisRays.map((ray) => (
+          <path
+            key={ray.key}
+            d={ray.d}
+            fill="none"
+            stroke={ray.tone === 'pos' ? AXIS_POS_LINE : AXIS_NEG_LINE}
+            strokeWidth={1.7}
+          />
+        ))}
       </g>
 
       {grid.origin.visible && inScreen(grid.origin.x, grid.origin.y) && (
@@ -468,7 +489,8 @@ function MapChart({
             x={item.x + 10}
             y={item.y - 8}
             fontSize="14.5"
-            fill="rgba(198, 213, 206, 0.68)"
+            fontWeight="600"
+            fill={item.tone === 'pos' ? AXIS_POS_LABEL : AXIS_NEG_LABEL}
             style={{ pointerEvents: 'none', userSelect: 'none' }}
           >
             {item.label}
@@ -1154,7 +1176,7 @@ export default function App() {
       </header>
 
       <div className="canvas-hint">
-        拖空白旋转球面重算投影 · 滚轮缩放焦距 · 拖文本标记反算坐标 · 拖锚点设置访问位置
+        拖空白旋转球面重算投影 · 滚轮缩放焦距 · 拖文本标记反算坐标 · 拖锚点设置访问位置 · 正轴青绿 / 负轴暖红
       </div>
 
       <aside className="inspector" data-panel>
