@@ -59,8 +59,8 @@ function computeViewportMetrics(width: number, height: number): ViewportMetrics 
   const visibleW = Math.max(300, safeW - desktopInspectorInset);
   const visibleH = safeW <= 820 ? Math.max(240, safeH - Math.min(safeH * 0.46, 420) - 20) : safeH;
   const cx = visibleW / 2;
-  const cy = visibleH / 2 + 16;
-  const baseScale = Math.min(BASE_FOCAL_SCALE, Math.min(visibleW, visibleH) * 0.4);
+  const cy = visibleH / 2 + 10;
+  const baseScale = Math.min(BASE_FOCAL_SCALE, Math.min(visibleW, visibleH) * 0.48);
   return { width: safeW, height: safeH, cx, cy, baseScale };
 }
 
@@ -514,21 +514,28 @@ function MapChart({
         </g>
       )}
 
-      {grid.axisLabels.map((item) =>
-        item.visible && inScreen(item.x, item.y) ? (
+      {grid.axisLabels.map((item) => {
+        if (!item.visible || !inScreen(item.x, item.y)) return null;
+        const nearTop = item.y < 112;
+        const nearBottom = item.y > metrics.height - 74;
+        const centered = nearTop || nearBottom;
+        const labelX = centered ? item.x : item.x + 10;
+        const labelY = nearTop ? item.y + 46 : nearBottom ? item.y - 14 : item.y - 8;
+        return (
           <text
             key={item.key}
-            x={item.x + 10}
-            y={item.y - 8}
+            x={labelX}
+            y={labelY}
             fontSize="14.5"
             fontWeight="600"
+            textAnchor={centered ? 'middle' : 'start'}
             fill={item.tone === 'pos' ? AXIS_POS_LABEL : AXIS_NEG_LABEL}
             style={{ pointerEvents: 'none', userSelect: 'none' }}
           >
             {item.label}
           </text>
-        ) : null,
-      )}
+        );
+      })}
 
       {grid.ringTicks.map((item) =>
         item.visible && inScreen(item.x, item.y) ? (
@@ -1208,7 +1215,7 @@ export default function App() {
       </header>
 
       <div className="canvas-hint">
-        拖空白旋转球面重算投影 · 滚轮缩放焦距 · 拖文本标记反算坐标 · 拖锚点设置访问位置 · 正轴青绿 / 负轴暖红
+        拖空白旋转 · 滚轮缩放 · 拖标记反算 · 正轴青绿渐变 / 负轴暖红渐变
       </div>
 
       <aside className="inspector" data-panel>
