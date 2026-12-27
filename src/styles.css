@@ -434,9 +434,29 @@ body.is-dragging * {
 }
 
 .rotate-controls {
+  position: absolute;
+  left: 24px;
+  bottom: 44px;
+  z-index: 46;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  padding: 5px;
+  border-radius: 12px;
+  background: rgba(17, 21, 21, 0.9);
+  border: 1px solid var(--line);
+  pointer-events: auto;
+}
+
+.rotate-controls .rotation-btn {
+  padding: 8px 11px;
+  border-radius: 8px;
+  font-size: 14px;
+}
+
+.rotate-controls .rotation-btn svg {
+  width: 15px;
+  height: 15px;
 }
 
 .btn.is-active {
@@ -1332,5 +1352,10 @@ body.is-dragging * {
     bottom: 10px;
     width: auto;
     height: min(46vh, 420px);
+  }
+
+  .rotate-controls {
+    left: 12px;
+    bottom: calc(20px + min(46vh, 420px));
   }
 }

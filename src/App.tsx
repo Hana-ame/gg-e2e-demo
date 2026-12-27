@@ -1597,36 +1597,6 @@ export default function App() {
             >
               <Compass size={15} /> 看 ∞
             </button>
-            <div className="rotate-controls" role="group" aria-label="缓慢旋转">
-              <button
-                type="button"
-                className={`btn icon-only rotate-btn${rotationDirection === 'cw' ? ' is-active' : ''}`}
-                onClick={() => toggleRotation('cw')}
-                title={
-                  rotationDirection === 'cw'
-                    ? '停止顺时针旋转'
-                    : '缓慢顺时针旋转'
-                }
-                aria-label="顺时针缓慢旋转"
-                aria-pressed={rotationDirection === 'cw'}
-              >
-                <RotateCw size={15} />
-              </button>
-              <button
-                type="button"
-                className={`btn icon-only rotate-btn${rotationDirection === 'ccw' ? ' is-active' : ''}`}
-                onClick={() => toggleRotation('ccw')}
-                title={
-                  rotationDirection === 'ccw'
-                    ? '停止逆时针旋转'
-                    : '缓慢逆时针旋转'
-                }
-                aria-label="逆时针缓慢旋转"
-                aria-pressed={rotationDirection === 'ccw'}
-              >
-                <RotateCcw size={15} />
-              </button>
-            </div>
             <button
               type="button"
               className="btn icon-only"
@@ -1642,6 +1612,37 @@ export default function App() {
 
       <div className="canvas-hint">
         拖空白旋转 · 滚轮缩放 · 拖标记反算 · 正轴青绿渐变 / 负轴暖红渐变
+      </div>
+
+      <div className="rotate-controls" role="group" aria-label="缓慢旋转">
+        <button
+          type="button"
+          className={`btn rotation-btn${rotationDirection === 'cw' ? ' is-active' : ''}`}
+          onClick={() => toggleRotation('cw')}
+          title={
+            rotationDirection === 'cw'
+              ? '停止顺时针旋转'
+              : '缓慢顺时针旋转'
+          }
+          aria-label="顺时针缓慢旋转"
+          aria-pressed={rotationDirection === 'cw'}
+        >
+          <RotateCw size={15} /> 顺时针
+        </button>
+        <button
+          type="button"
+          className={`btn rotation-btn${rotationDirection === 'ccw' ? ' is-active' : ''}`}
+          onClick={() => toggleRotation('ccw')}
+          title={
+            rotationDirection === 'ccw'
+              ? '停止逆时针旋转'
+              : '缓慢逆时针旋转'
+          }
+          aria-label="逆时针缓慢旋转"
+          aria-pressed={rotationDirection === 'ccw'}
+        >
+          <RotateCcw size={15} /> 逆时针
+        </button>
       </div>
 
       <aside className="inspector" data-panel>
