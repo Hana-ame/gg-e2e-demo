@@ -796,7 +796,7 @@ export default function App() {
       </header>
 
       <div className="canvas-hint">
-        拖空白旋转 · 滚轮缩放（≥1.05× 自动细化）· 点像素展开折叠列表 · 拖已选点/锚点反算
+        拖空白旋转 · 滚轮以鼠标为中心缩放（马赛克随缩放连贯放缩）· 点像素展开折叠列表 · 拖已选点/锚点反算
       </div>
 
       <div className="rotate-controls" role="group" aria-label="缓慢旋转">
@@ -945,7 +945,7 @@ export default function App() {
         {!selectedText && !selectedAgent && !showingCluster && (
           <div className="inspector-body">
             <p className="lead">
-              选中的两个维度先球极化到单位球面，再由独立 Canvas 点云引擎实时球极投影；远景使用分层密度采样，放大至 1.05× 停手后自动展开全量精细点云。
+              选中的两个维度先球极化到单位球面，再由独立 Canvas 马赛克点云引擎每帧全量实时投影；拖动、缩放与静止保持一致密度，马赛克块随缩放平滑放缩。
             </p>
 
             <div className="formula-card">

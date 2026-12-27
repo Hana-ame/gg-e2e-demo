@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, join, relative, sep } from 'node:path';
-import { clampSummary } from '../src/model.ts';
+import { clampSummary, MAX_COORDINATE } from '../src/model.ts';
 import type { AutoDimensionDef, SyncCardInput, SyncResult } from './db.ts';
 
 export const AUTO_DIMENSIONS: AutoDimensionDef[] = [
@@ -152,24 +152,59 @@ function hashJitter(hash: string, amplitude: number): number {
   return (prefix / 0xffffff - 0.5) * amplitude;
 }
 
-/** Percentile ranks spread dated/quantized files evenly into [-2.5, 2.5]. */
-function percentileRanks(
+/**
+ * Cauchy/tangent percentile spread: maps sorted items smoothly across the full
+ * Riemann sphere (-∞ .. 0 .. +∞, clamped only by ±MAX_COORDINATE) so large
+ * values naturally fill the South Pole (原点 ±大数) instead of hitting a hard
+ * ±2.5 square boundary.
+ */
+function stereographicRanks(
   docs: ParsedDoc[],
   keyFn: (doc: ParsedDoc) => number,
 ): Map<string, number> {
   const sorted = [...docs].sort((a, b) => keyFn(a) - keyFn(b) || a.path.localeCompare(b.path));
   const out = new Map<string, number>();
-  const last = Math.max(1, sorted.length - 1);
-  sorted.forEach((doc, index) => {
-    out.set(doc.path, sorted.length <= 1 ? 0 : round3((index / last) * 5 - 2.5));
-  });
+  const n = sorted.length;
+  if (n <= 1) {
+    if (n === 1) out.set(sorted[0].path, 0);
+    return out;
+  }
+  for (let index = 0; index < n; index += 1) {
+    const u = (index + 0.5) / n;
+    const raw = Math.tan((u - 0.5) * Math.PI);
+    const clamped = Math.max(-MAX_COORDINATE, Math.min(MAX_COORDINATE, raw));
+    out.set(sorted[index].path, round3(clamped));
+  }
+  return out;
+}
+
+/**
+ * Half-Cauchy positive spread for non-negative link counts: 0 stays 0 (∞),
+ * while linked docs spread smoothly from ~0 through 1 (equator) toward +∞.
+ */
+function positiveStereographicRanks(docs: ParsedDoc[]): Map<string, number> {
+  const linked = docs.filter((doc) => doc.links > 0);
+  const out = new Map<string, number>();
+  if (linked.length === 0) return out;
+  const sorted = [...linked].sort(
+    (a, b) => a.links - b.links || a.path.localeCompare(b.path),
+  );
+  const m = sorted.length;
+  for (let index = 0; index < m; index += 1) {
+    const u = (index + 0.5) / m;
+    const base = Math.tan(u * Math.PI * 0.5);
+    const jitter = hashJitter(sorted[index].hash, Math.min(0.06, base * 0.03));
+    const val = Math.max(0.001, Math.min(MAX_COORDINATE, base + jitter));
+    out.set(sorted[index].path, round3(val));
+  }
   return out;
 }
 
 /**
  * Scans a local Markdown knowledge base into lightweight cards. Full bodies are
  * never persisted; only title/path/short summary/hash and auto dimensions are
- * produced. Auto dimensions stay bounded inside [-2.5, 2.5].
+ * produced. Continuous auto dimensions use Cauchy/tangent ranks to cover the
+ * entire Riemann sphere without artificial ±2.5 clipping.
  */
 export async function scanKnowledgeBase(options: ScanOptions): Promise<ScanResult> {
   const started = Date.now();
@@ -218,28 +253,23 @@ export async function scanKnowledgeBase(options: ScanOptions): Promise<ScanResul
     }
   }
 
-  const maxLinks = Math.max(1, ...docs.map((doc) => doc.links));
-  const timeRanks = percentileRanks(docs, (doc) => doc.updatedAt);
-  const sizeRanks = percentileRanks(docs, (doc) => Math.log1p(doc.bytes));
+  const timeRanks = stereographicRanks(docs, (doc) => doc.updatedAt);
+  const sizeRanks = stereographicRanks(docs, (doc) => Math.log1p(doc.bytes));
+  const linkRanks = positiveStereographicRanks(docs);
 
-  const cards: SyncCardInput[] = docs.map((doc) => {
-    const linkBase = doc.links > 0 ? round3((Math.log1p(doc.links) / Math.log1p(maxLinks)) * 2.5) : 0;
-    const linkScore =
-      doc.links > 0 ? round3(Math.min(2.5, Math.max(0, linkBase + hashJitter(doc.hash, 0.06)))) : 0;
-    return {
-      title: doc.title,
-      path: doc.path,
-      summary: doc.summary,
-      sourceHash: doc.hash,
-      updatedAt: doc.updatedAt,
-      values: {
-        'auto-time': timeRanks.get(doc.path) ?? 0,
-        'auto-link': linkScore,
-        'auto-size': sizeRanks.get(doc.path) ?? 0,
-        'auto-kind': doc.kind === 'index' ? 2.5 : -2.5,
-      },
-    };
-  });
+  const cards: SyncCardInput[] = docs.map((doc) => ({
+    title: doc.title,
+    path: doc.path,
+    summary: doc.summary,
+    sourceHash: doc.hash,
+    updatedAt: doc.updatedAt,
+    values: {
+      'auto-time': timeRanks.get(doc.path) ?? 0,
+      'auto-link': doc.links > 0 ? (linkRanks.get(doc.path) ?? 0) : 0,
+      'auto-size': sizeRanks.get(doc.path) ?? 0,
+      'auto-kind': doc.kind === 'index' ? 2.5 : -2.5,
+    },
+  }));
 
   return {
     cards,

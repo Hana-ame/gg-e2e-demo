@@ -9,6 +9,7 @@ import {
   addDimensionToState,
   createDefaultState,
   createEmptyText,
+  MAX_COORDINATE,
 } from '../src/model.ts';
 
 test('knowledge-base scanner produces lightweight cards with auto dimensions in range', async () => {
@@ -74,7 +75,7 @@ updated: 2026-12-25
     assert.ok(a.values['auto-time'] > byPath.get('notes/b.md')!.values['auto-time']);
     for (const card of result.cards) {
       for (const key of ['auto-time', 'auto-link', 'auto-size']) {
-        assert.ok(card.values[key] >= -2.5 && card.values[key] <= 2.5, `${key} out of range`);
+        assert.ok(Number.isFinite(card.values[key]) && Math.abs(card.values[key]) <= MAX_COORDINATE, `${key} out of range`);
       }
     }
   } finally {

@@ -98,8 +98,8 @@ export type PairProjection = ScreenProjection & {
 export const SPHERE_SCALE = 1;
 export const BASE_FOCAL_SCALE = 400;
 export const INITIAL_ZOOM = 0.55;
-export const MIN_ZOOM = 0.25;
-export const MAX_ZOOM = 32;
+export const MIN_ZOOM = 0.2;
+export const MAX_ZOOM = 512;
 export const MAX_COORDINATE = 100000;
 export const BACK_POLE_CLIP_Z = 0.985;
 
