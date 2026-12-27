@@ -1359,3 +1359,99 @@ body.is-dragging * {
     bottom: calc(20px + min(46vh, 420px));
   }
 }
+/* ---------- local SQLite database gate & knowledge-card fields ---------- */
+
+.path-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.path-field input {
+  flex: 1;
+  min-width: 0;
+}
+
+.path-copy-btn {
+  width: 38px;
+  height: 38px;
+}
+
+.field > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.field-count {
+  font-style: normal;
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-size: 12.5px;
+  color: #82918a;
+  font-variant-numeric: tabular-nums;
+}
+
+.recall-path,
+.cluster-row-path {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #8fa69c;
+}
+
+.cluster-row-path {
+  margin-top: 2px;
+}
+
+.recall-path {
+  margin-top: 2px;
+}
+
+.db-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(7, 10, 10, 0.9);
+  backdrop-filter: blur(6px);
+}
+
+.db-gate-card {
+  width: min(460px, 100%);
+  padding: 26px 28px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--panel);
+  box-shadow: 0 22px 70px rgba(0, 0, 0, 0.45);
+}
+
+.db-gate-card h2 {
+  margin: 6px 0 10px;
+  font-size: 24px;
+  line-height: 1.25;
+}
+
+.db-gate-card p {
+  margin: 0 0 12px;
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+
+.db-gate-hint code {
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-size: 13px;
+  color: #d7e1dc;
+  background: rgba(10, 14, 13, 0.8);
+}

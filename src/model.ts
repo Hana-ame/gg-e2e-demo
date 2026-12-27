@@ -2,14 +2,23 @@ export type Dimension = {
   id: string;
   name: string;
   color: string;
+  /** auto = recomputed by the offline scanner; manual = owned by the user. */
+  owner?: 'auto' | 'manual';
 };
 
+/**
+ * A knowledge card is only a lightweight pointer: title + path + short summary.
+ * The full Markdown body stays on disk and is opened by following `path`.
+ */
 export type TextItem = {
   id: string;
   title: string;
-  body: string;
-  values: Record<string, number>;
+  path: string;
+  summary: string;
+  sourceHash: string;
   createdAt: number;
+  updatedAt: number;
+  values: Record<string, number>;
 };
 
 /**
@@ -86,7 +95,6 @@ export type PairProjection = ScreenProjection & {
   atInfinity: boolean;
 };
 
-export const STORAGE_KEY = 'text-recall-map-v2';
 export const SPHERE_SCALE = 1;
 export const BASE_FOCAL_SCALE = 400;
 export const MIN_ZOOM = 0.25;
@@ -141,6 +149,12 @@ export function roundValue(value: number): number {
   if (!Number.isFinite(value)) return 0;
   const rounded = Math.round(value * 1000) / 1000;
   return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+export const CARD_SUMMARY_MAX_LENGTH = 120;
+
+export function clampSummary(value: string): string {
+  return value.slice(0, CARD_SUMMARY_MAX_LENGTH);
 }
 
 export function getValue(text: TextItem, dimId: string): number {
@@ -492,8 +506,11 @@ export function createDefaultState(): CanvasState {
     {
       id: 'text-vector',
       title: '向量召回笔记',
-      body: '先将选中的两个维度球极化到黎曼球，再随拖动视角实时球极投影到 2D 平面。',
+      path: 'notes/vector-recall.md',
+      summary: '选中的两个维度先球极化到黎曼球，再随视角实时球极投影。',
+      sourceHash: '',
       createdAt: 1,
+      updatedAt: 1,
       values: {
         'dim-semantic': 3.2,
         'dim-time': 1.4,
@@ -505,8 +522,11 @@ export function createDefaultState(): CanvasState {
     {
       id: 'text-polar',
       title: '反向象限样本',
-      body: '正负号决定方位角 atan2(b, a)，符号翻转落在原点另一侧。',
+      path: 'notes/opposite-quadrant.md',
+      summary: '正负号决定方位角 atan2(b, a)，符号翻转落在原点另一侧。',
+      sourceHash: '',
       createdAt: 2,
+      updatedAt: 2,
       values: {
         'dim-semantic': -2.8,
         'dim-time': 1.2,
@@ -518,8 +538,11 @@ export function createDefaultState(): CanvasState {
     {
       id: 'text-infinity',
       title: '无穷远点 ∞',
-      body: '当前映射的两个维度都为 0，对应黎曼球北极 ∞；拖动画布或点右侧可旋转过去查看。',
+      path: 'notes/infinity-pole.md',
+      summary: '映射的两个维度都为 0 时落在黎曼球北极 ∞，是待整理收件箱。',
+      sourceHash: '',
       createdAt: 3,
+      updatedAt: 3,
       values: {
         'dim-semantic': 0,
         'dim-time': 0,
@@ -531,8 +554,11 @@ export function createDefaultState(): CanvasState {
     {
       id: 'text-collapse',
       title: '大数汇聚点',
-      body: '正大数与负大数都会汇聚到南极，在默认球极投影下紧贴屏幕中心原点。',
+      path: 'notes/south-pole.md',
+      summary: '正大数与负大数都会汇聚到南极，在默认球极投影下紧贴原点。',
+      sourceHash: '',
       createdAt: 4,
+      updatedAt: 4,
       values: {
         'dim-semantic': 240,
         'dim-time': -180,
@@ -544,8 +570,11 @@ export function createDefaultState(): CanvasState {
     {
       id: 'text-slow',
       title: '微弱信号',
-      body: '绝对值较小但非零的坐标远离原点，靠近无穷远点方向。',
+      path: 'notes/weak-signal.md',
+      summary: '绝对值较小但非零的坐标远离原点，靠近无穷远点方向。',
+      sourceHash: '',
       createdAt: 5,
+      updatedAt: 5,
       values: {
         'dim-semantic': 0.55,
         'dim-time': -0.65,
@@ -557,8 +586,11 @@ export function createDefaultState(): CanvasState {
     {
       id: 'text-layout',
       title: '另一对维度',
-      body: '切换顶栏 X/Y 维度后，同一批文本会按新的两维重新球极化排布。',
+      path: 'notes/another-pair.md',
+      summary: '切换顶栏 X/Y 维度后，同一批卡片会按新的两维重新球极化排布。',
+      sourceHash: '',
       createdAt: 6,
+      updatedAt: 6,
       values: {
         'dim-semantic': -0.8,
         'dim-time': 1.3,
@@ -599,11 +631,15 @@ export function createDefaultState(): CanvasState {
 export function createEmptyText(dimensions: Dimension[]): TextItem {
   const values: Record<string, number> = {};
   for (const dim of dimensions) values[dim.id] = 0;
+  const now = Date.now();
   return {
-    id: nextId('text'),
-    title: '新文本',
-    body: '在右侧填写正文与各维度数值；0 对应无穷远点 ∞。',
-    createdAt: Date.now(),
+    id: nextId('card'),
+    title: '新知识卡片',
+    path: '',
+    summary: '',
+    sourceHash: '',
+    createdAt: now,
+    updatedAt: now,
     values,
   };
 }
@@ -776,8 +812,9 @@ export function normalizeState(raw: unknown): CanvasState {
       typeof item.color === 'string' && item.color
         ? item.color
         : dimensionColorAt(dimensions.length);
+    const owner: Dimension['owner'] = item.owner === 'auto' ? 'auto' : 'manual';
     seenDimIds.add(id);
-    dimensions.push({ id, name, color });
+    dimensions.push({ id, name, color, owner });
   }
 
   if (dimensions.length < 2) return createDefaultState();
@@ -794,12 +831,18 @@ export function normalizeState(raw: unknown): CanvasState {
       const value = rawValues[dimId];
       values[dimId] = typeof value === 'number' && Number.isFinite(value) ? value : 0;
     }
+    const createdAt =
+      typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : Date.now();
+    const updatedAt =
+      typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : createdAt;
     texts.push({
       id: item.id,
-      title: typeof item.title === 'string' ? item.title : '未命名文本',
-      body: typeof item.body === 'string' ? item.body : '',
-      createdAt:
-        typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : Date.now(),
+      title: typeof item.title === 'string' ? item.title : '未命名知识卡片',
+      path: typeof item.path === 'string' ? item.path.trim() : '',
+      summary: clampSummary(typeof item.summary === 'string' ? item.summary : ''),
+      sourceHash: typeof item.sourceHash === 'string' ? item.sourceHash : '',
+      createdAt,
+      updatedAt,
       values,
     });
   }
@@ -832,32 +875,4 @@ export function normalizeState(raw: unknown): CanvasState {
   );
 
   return { dimensions, texts, agents, view };
-}
-
-export function loadState(): CanvasState {
-  if (typeof window === 'undefined') return createDefaultState();
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createDefaultState();
-    return normalizeState(JSON.parse(raw));
-  } catch {
-    return createDefaultState();
-  }
-}
-
-export function saveState(state: CanvasState): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify({
-        dimensions: state.dimensions,
-        texts: state.texts,
-        agents: state.agents,
-        view: state.view,
-      }),
-    );
-  } catch {
-    // Storage may be unavailable; the map still works in memory.
-  }
 }

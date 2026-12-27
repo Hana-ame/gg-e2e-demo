@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
+    "dev:api": "tsx server/index.ts --api-only",
+    "local": "tsx server/index.ts",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",

@@ -7,7 +7,9 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import {
+  Check,
   Compass,
+  Copy,
   Layers,
   MapPin,
   Maximize2,
@@ -17,9 +19,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { fetchCanvasState, putCanvasState } from './api';
 import {
   addDimensionToState,
   BASE_FOCAL_SCALE,
+  CARD_SUMMARY_MAX_LENGTH,
   cameraLookingAt,
   clampZoom,
   clusterScreenPoints,
@@ -33,7 +37,6 @@ import {
   formatValue,
   getValue,
   inversePair,
-  loadState,
   markerColorForText,
   normalizeState,
   pairToSphere,
@@ -43,8 +46,6 @@ import {
   rotateCameraByDrag,
   rotateCameraByScreenRotation,
   roundValue,
-  saveState,
-  STORAGE_KEY,
   type AgentAnchor,
   type Camera,
   type CanvasState,
@@ -169,7 +170,7 @@ function estimateLineWidth(text: string, fontSize: number): number {
 }
 
 function estimateTextLabelWidth(text: TextItem, point: TextMapPoint, dimX: Dimension, dimY: Dimension): number {
-  const titleWidth = estimateLineWidth(text.title || '未命名文本', 17);
+  const titleWidth = estimateLineWidth(text.title || '未命名卡片', 17);
   const meta = `${dimX.name} ${formatValue(point.a)} · ${dimY.name} ${formatValue(point.b)}${point.atInfinity ? ' · ∞' : ''}`;
   const metaWidth = estimateLineWidth(meta, 13.5);
   return Math.min(310, Math.max(156, Math.max(titleWidth, metaWidth) + 26));
@@ -705,7 +706,7 @@ function TextMarkerView({
       <span className="marker-dot" style={{ background: color }} />
       {placement && (
         <div className="marker-label" style={{ left: placement.dx, top: placement.dy }}>
-          <div className="marker-title">{text.title || '未命名文本'}</div>
+          <div className="marker-title">{text.title || '未命名卡片'}</div>
           <div className="marker-meta">
             {dimX.name} {formatValue(point.a)} · {dimY.name} {formatValue(point.b)}
             {point.atInfinity ? ' · ∞' : ''}
@@ -819,8 +820,41 @@ function AnchorPinView({
   );
 }
 
+function CopyPathButton({ path }: { path: string }) {
+  const [copied, setCopied] = useState(false);
+  const value = path.trim();
+  const handleCopy = async () => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1400);
+    } catch {
+      setCopied(false);
+    }
+  };
+  return (
+    <button
+      type="button"
+      className="icon-btn subtle path-copy-btn"
+      onClick={() => void handleCopy()}
+      disabled={!value}
+      title={copied ? '已复制 path' : '复制 path'}
+      aria-label={copied ? '已复制 path' : '复制 path'}
+    >
+      {copied ? <Check size={14} /> : <Copy size={14} />}
+    </button>
+  );
+}
+
 export default function App() {
-  const [state, setState] = useState<CanvasState>(() => loadState());
+  const [state, setState] = useState<CanvasState>(() => createDefaultState());
+  const [dbReady, setDbReady] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const skipNextSaveRef = useRef(true);
   const [selection, setSelection] = useState<Selection>(null);
   const [selectedClusterIds, setSelectedClusterIds] = useState<string[] | null>(null);
   const [clusterQuery, setClusterQuery] = useState('');
@@ -839,21 +873,58 @@ export default function App() {
   const stateRef = useRef(state);
   stateRef.current = state;
 
-  // Debounced persistence keeps dragging/editing responsive with thousands of texts.
+  // Load the canvas from the local SQLite service; never fall back to localStorage.
   useEffect(() => {
-    const handle = window.setTimeout(() => saveState(state), 320);
+    const controller = new AbortController();
+    setLoadError(null);
+    fetchCanvasState(controller.signal)
+      .then((remote) => {
+        skipNextSaveRef.current = true;
+        setState(normalizeState(remote));
+        setSaveStatus('idle');
+        setSaveError(null);
+        setDbReady(true);
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        setLoadError(error instanceof Error ? error.message : '无法连接本地数据库服务');
+        setDbReady(false);
+      });
+    return () => controller.abort();
+  }, [loadAttempt]);
+
+  // Debounced writes go to the local SQLite service.
+  useEffect(() => {
+    if (!dbReady) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
+    setSaveStatus('saving');
+    setSaveError(null);
+    const handle = window.setTimeout(() => {
+      putCanvasState(state)
+        .then(() => setSaveStatus('saved'))
+        .catch((error: unknown) => {
+          setSaveStatus('error');
+          setSaveError(error instanceof Error ? error.message : '保存失败');
+        });
+    }, 320);
     return () => window.clearTimeout(handle);
-  }, [state]);
+  }, [state, dbReady]);
 
   useEffect(() => {
-    const flush = () => saveState(stateRef.current);
+    if (!dbReady) return;
+    const flush = () => {
+      void putCanvasState(stateRef.current, { keepalive: true }).catch(() => undefined);
+    };
     window.addEventListener('pagehide', flush);
     window.addEventListener('beforeunload', flush);
     return () => {
       window.removeEventListener('pagehide', flush);
       window.removeEventListener('beforeunload', flush);
     };
-  }, []);
+  }, [dbReady]);
 
   useEffect(() => {
     if (!rotationDirection) return;
@@ -1011,7 +1082,8 @@ export default function App() {
     return selectedClusterTexts.filter(
       (text) =>
         (text.title || '').toLowerCase().includes(query) ||
-        (text.body || '').toLowerCase().includes(query),
+        (text.path || '').toLowerCase().includes(query) ||
+        (text.summary || '').toLowerCase().includes(query),
     );
   }, [selectedClusterTexts, clusterQuery]);
 
@@ -1045,7 +1117,7 @@ export default function App() {
       const isOpenCluster =
         openClusterFirst !== undefined && cluster.ids.includes(openClusterFirst);
       const selectedTitle =
-        containsSelected && selectedText ? selectedText.title || '未命名文本' : null;
+        containsSelected && selectedText ? selectedText.title || '未命名卡片' : null;
       items.push({
         key: cluster.key,
         kind: 'cluster',
@@ -1420,8 +1492,7 @@ export default function App() {
   };
 
   const resetSample = () => {
-    if (!window.confirm('重置为示例地图？当前文本、访问锚点和维度都会被替换。')) return;
-    window.localStorage.removeItem(STORAGE_KEY);
+    if (!window.confirm('重置为示例地图？数据库里的知识卡片、访问锚点和维度都会被替换。')) return;
     const fresh = createDefaultState();
     setState(normalizeState(fresh));
     setSelection(null);
@@ -1444,6 +1515,34 @@ export default function App() {
 
   return (
     <div className="app">
+      {!dbReady && (
+        <div className="db-gate" role="alert">
+          <div className="db-gate-card">
+            <div className="eyebrow">LOCAL SQLITE</div>
+            <h2>{loadError ? '本地数据库未连接' : '正在连接本地数据库…'}</h2>
+            {loadError ? (
+              <>
+                <p>{loadError}</p>
+                <p className="db-gate-hint">
+                  请确认本地服务已启动（在项目目录运行 <code>npm run local</code>），再重试。
+                </p>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => {
+                    setLoadError(null);
+                    setLoadAttempt((attempt) => attempt + 1);
+                  }}
+                >
+                  重新连接
+                </button>
+              </>
+            ) : (
+              <p>正在从本地 SQLite 读取知识卡片、访问锚点和坐标。</p>
+            )}
+          </div>
+        </div>
+      )}
       <div
         ref={canvasRef}
         className="canvas-root"
@@ -1506,7 +1605,7 @@ export default function App() {
               selected={selectedInCluster || clusterIsOpen}
               selectedTitle={
                 selectedInCluster && selectedText
-                  ? selectedText.title || '未命名文本'
+                  ? selectedText.title || '未命名卡片'
                   : null
               }
               placement={labelLayout.placements.get(cluster.key) ?? null}
@@ -1581,7 +1680,7 @@ export default function App() {
           </div>
           <div className="toolbar">
             <button type="button" className="btn primary" onClick={addText}>
-              <Plus size={15} /> 文本节点
+              <Plus size={15} /> 知识卡片
             </button>
             <button type="button" className="btn" onClick={addAnchor}>
               <MapPin size={15} /> 访问锚点
@@ -1650,7 +1749,7 @@ export default function App() {
           <div>
             <div className="eyebrow">
               {selectedText
-                ? 'TEXT NODE'
+                ? 'KNOWLEDGE CARD'
                 : selectedAgent
                   ? 'ACCESS ANCHOR'
                   : showingCluster
@@ -1659,11 +1758,11 @@ export default function App() {
             </div>
             <h2>
               {selectedText
-                ? '文本节点'
+                ? '知识卡片'
                 : selectedAgent
                   ? '访问锚点'
                   : showingCluster
-                    ? '重合文本'
+                    ? '重合卡片'
                     : '投影概览'}
             </h2>
           </div>
@@ -1699,11 +1798,11 @@ export default function App() {
                 setClusterQuery(event.target.value);
                 setClusterListLimit(MAX_CLUSTER_LIST_ROWS);
               }}
-              placeholder={`搜索 ${selectedClusterTexts.length} 个文本的标题或内容`}
-              aria-label="搜索重合文本"
+              placeholder={`搜索 ${selectedClusterTexts.length} 张卡片的标题、path 或短说明`}
+              aria-label="搜索重合卡片"
             />
             <div className="section-title">
-              <span>簇内文本</span>
+              <span>簇内卡片</span>
               <span className="section-meta">
                 {filteredClusterTexts.length} / {selectedClusterTexts.length}
               </span>
@@ -1711,7 +1810,7 @@ export default function App() {
             <div className="recall-list cluster-list">
               {filteredClusterTexts.length === 0 && (
                 <div className="empty-note">
-                  {clusterQuery.trim() ? '没有匹配的文本。' : '簇内没有可显示的文本。'}
+                  {clusterQuery.trim() ? '没有匹配的卡片。' : '簇内没有可显示的卡片。'}
                 </div>
               )}
               {filteredClusterTexts.slice(0, clusterListLimit).map((text, index) => (
@@ -1728,12 +1827,15 @@ export default function App() {
                       {String(index + 1).padStart(2, '0')}
                     </span>
                     <span className="recall-title">
-                      {text.title || '未命名文本'}
+                      {text.title || '未命名知识卡片'}
                     </span>
                   </div>
-                  {text.body.trim() && (
+                  {text.path.trim() && (
+                    <span className="cluster-row-path">{text.path.trim()}</span>
+                  )}
+                  {text.summary.trim() && (
                     <span className="cluster-row-body">
-                      {text.body.trim().slice(0, 90)}
+                      {text.summary.trim().slice(0, 90)}
                     </span>
                   )}
                   <div className="recall-pair">
@@ -1789,7 +1891,7 @@ export default function App() {
             <div className="stat-grid">
               <div className="stat-cell">
                 <strong>{state.texts.length}</strong>
-                <span>文本标记</span>
+                <span>知识卡片</span>
               </div>
               <div className="stat-cell">
                 <strong>{state.agents.length}</strong>
@@ -1859,7 +1961,7 @@ export default function App() {
 
             <div className="quick-actions">
               <button type="button" className="btn" onClick={addText}>
-                <Plus size={14} /> 添加文本
+                <Plus size={14} /> 添加知识卡片
               </button>
               <button type="button" className="btn" onClick={addAnchor}>
                 <MapPin size={14} /> 添加锚点
@@ -1879,20 +1981,43 @@ export default function App() {
                 type="text"
                 value={selectedText.title}
                 onChange={(event) =>
-                  updateText(selectedText.id, { title: event.target.value })
+                  updateText(selectedText.id, { title: event.target.value, updatedAt: Date.now() })
                 }
-                placeholder="文本标题"
+                placeholder="知识卡片标题"
               />
             </label>
             <label className="field">
-              <span>内容</span>
+              <span>原文 path</span>
+              <div className="path-field">
+                <input
+                  type="text"
+                  value={selectedText.path}
+                  onChange={(event) =>
+                    updateText(selectedText.id, { path: event.target.value, updatedAt: Date.now() })
+                  }
+                  placeholder="notes/example.md"
+                />
+                <CopyPathButton path={selectedText.path} />
+              </div>
+            </label>
+            <label className="field">
+              <span>
+                短说明
+                <em className="field-count">
+                  {selectedText.summary.length}/{CARD_SUMMARY_MAX_LENGTH}
+                </em>
+              </span>
               <textarea
-                rows={4}
-                value={selectedText.body}
+                rows={2}
+                maxLength={CARD_SUMMARY_MAX_LENGTH}
+                value={selectedText.summary}
                 onChange={(event) =>
-                  updateText(selectedText.id, { body: event.target.value })
+                  updateText(selectedText.id, {
+                    summary: event.target.value.slice(0, CARD_SUMMARY_MAX_LENGTH),
+                    updatedAt: Date.now(),
+                  })
                 }
-                placeholder="写入文本内容"
+                placeholder="一句话说明；长文本留在 path 指向的原文里"
               />
             </label>
 
@@ -1935,7 +2060,7 @@ export default function App() {
             </div>
             <p className="micro-note">
               当前映射：{axisDimX.name}（X） × {axisDimY.name}（Y）。
-              拖动地图上的文本标记会反向修改这两个坐标；其余维度不进入坐标，只在这里显示数值。
+              拖动地图上的知识卡片会反向修改这两个坐标；其余维度不进入坐标，只在这里显示数值。
             </p>
 
             <div className="danger-row">
@@ -2031,7 +2156,7 @@ export default function App() {
             </div>
             <div className="recall-list">
               {recallRows.length === 0 && (
-                <div className="empty-note">地图上还没有文本节点。</div>
+                <div className="empty-note">地图上还没有知识卡片。</div>
               )}
               {recallRows.slice(0, recallLimit).map((row, index) => {
                 const otherDims = state.dimensions.filter(
@@ -2058,12 +2183,15 @@ export default function App() {
                         {String(index + 1).padStart(2, '0')}
                       </span>
                       <span className="recall-title">
-                        {row.text.title || '未命名文本'}
+                        {row.text.title || '未命名卡片'}
                       </span>
                       <span className="recall-score">
                         {row.distance.toFixed(2)} rad
                       </span>
                     </div>
+                    {row.text.path.trim() && (
+                      <span className="recall-path">{row.text.path.trim()}</span>
+                    )}
                     <div className="recall-pair">
                       <span>
                         <i style={{ background: axisDimX.color }} />
@@ -2114,7 +2242,11 @@ export default function App() {
         )}
 
         <div className="inspector-foot">
-          本地自动保存 · 只有文本节点，agent 仅显示为访问锚点
+          {saveStatus === 'saving'
+            ? '本地 SQLite 保存中…'
+            : saveStatus === 'error'
+              ? `保存失败：${saveError ?? '未知错误'}`
+              : '本地 SQLite 自动保存 · 长文本按 path 访问'}
         </div>
       </aside>
 

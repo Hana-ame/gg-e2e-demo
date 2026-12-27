@@ -11,7 +11,6 @@ import {
   ensureDistinctPair,
   formatValue,
   inversePair,
-  loadState,
   normalizeState,
   pairToSphere,
   projectPair,
@@ -191,17 +190,32 @@ test('default state contains only text nodes and gives every text every dimensio
 test('normalization fills missing dimension values with zero and repairs dimensions/view', () => {
   const normalized = normalizeState({
     dimensions: [
-      { id: 'a', name: 'A', color: '#fff' },
+      { id: 'a', name: 'A', color: '#fff', owner: 'auto' },
       { id: 'b', name: 'B', color: '#000' },
     ],
-    texts: [{ id: 't1', title: 'T', body: 'B', values: { a: 3 } }],
+    texts: [
+      {
+        id: 't1',
+        title: 'T',
+        path: ' notes/card.md ',
+        summary: '短说明',
+        sourceHash: 'abc123',
+        values: { a: 3 },
+      },
+    ],
     agents: [{ id: 'g1', name: 'S', a: 1.5, b: -2.25, dimX: 'a', dimY: 'a' }],
     view: { dimX: 'missing', dimY: 'a' },
   });
 
   assert.equal(normalized.dimensions.length, 2);
+  assert.equal(normalized.dimensions[0].owner, 'auto');
+  assert.equal(normalized.dimensions[1].owner, 'manual');
   assert.equal(normalized.texts[0].values.a, 3);
   assert.equal(normalized.texts[0].values.b, 0);
+  assert.equal(normalized.texts[0].path, 'notes/card.md');
+  assert.equal(normalized.texts[0].summary, '短说明');
+  assert.equal(normalized.texts[0].sourceHash, 'abc123');
+  assert.equal(normalized.texts[0].updatedAt, normalized.texts[0].createdAt);
   assert.notEqual(normalized.agents[0].dimX, normalized.agents[0].dimY);
   assert.equal(normalized.agents[0].a, 1.5);
   assert.equal(normalized.agents[0].b, -2.25);
@@ -222,7 +236,26 @@ test('value formatting stays short and readable', () => {
   assert.equal(formatValue(-0.0001), '0');
   assert.equal(formatValue(8.5), '8.5');
   assert.equal(roundValue(-0.0001), 0);
-  assert.equal(typeof loadState, 'function');
+});
+
+test('cards stay lightweight: summary is clamped to 120 chars and path is required by default state', () => {
+  const longSummary = '字'.repeat(180);
+  const normalized = normalizeState({
+    dimensions: [
+      { id: 'a', name: 'A', color: '#fff' },
+      { id: 'b', name: 'B', color: '#000' },
+    ],
+    texts: [{ id: 't1', title: 'T', summary: longSummary, values: { a: 1, b: 2 } }],
+    agents: [],
+    view: { dimX: 'a', dimY: 'b' },
+  });
+  assert.equal(normalized.texts[0].summary.length, 120);
+  assert.equal(normalized.texts[0].path, '');
+  assert.equal('body' in normalized.texts[0], false);
+  for (const text of createDefaultState().texts) {
+    assert.ok(text.path.endsWith('.md'));
+    assert.ok(text.summary.length <= 120);
+  }
 });
 
 test('screen rotation rolls the map clockwise or counterclockwise around center', () => {
