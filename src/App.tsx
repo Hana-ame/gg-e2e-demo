@@ -126,138 +126,126 @@ function EditableNumber({
   );
 }
 
-function contourPath(
-  cx: number,
-  cy: number,
-  rx: number,
-  ry: number,
-  phase: number,
-): string {
-  const count = 14;
-  const points = Array.from({ length: count }, (_, index) => {
-    const angle = (index / count) * Math.PI * 2;
-    const wobble =
-      1 + 0.12 * Math.sin(angle * 3 + phase) + 0.06 * Math.cos(angle * 2 - phase * 0.7);
-    return [
-      cx + Math.cos(angle) * rx * wobble,
-      cy + Math.sin(angle) * ry * wobble,
-    ] as const;
-  });
-  const mid = (a: readonly [number, number], b: readonly [number, number]) =>
-    [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] as const;
-  const start = mid(points[count - 1], points[0]);
-  let d = `M ${start[0].toFixed(1)} ${start[1].toFixed(1)}`;
-  for (let index = 0; index < count; index += 1) {
-    const point = points[index];
-    const next = mid(point, points[(index + 1) % count]);
-    d += ` Q ${point[0].toFixed(1)} ${point[1].toFixed(1)} ${next[0].toFixed(1)} ${next[1].toFixed(1)}`;
-  }
-  return `${d} Z`;
+const GRID_VALUES = [-16, -8, -4, -2, -1, -0.5, -0.25, 0.25, 0.5, 1, 2, 4, 8, 16];
+const GRID_SAMPLES = 97;
+
+function sampleInfiniteAxis(t: number): number {
+  const sign = t < 0 ? -1 : 1;
+  return sign * (Math.exp(Math.abs(t) * 3.8) - 1);
 }
 
-const MAP_CONTOURS = [
-  { cx: -330, cy: 240, rx: 185, ry: 112, phase: 0.5, layers: 4 },
-  { cx: 330, cy: 260, rx: 205, ry: 120, phase: 2.2, layers: 4 },
-  { cx: 315, cy: -230, rx: 165, ry: 125, phase: 4.1, layers: 3 },
-  { cx: -350, cy: -245, rx: 130, ry: 85, phase: 5.2, layers: 3 },
-  { cx: 30, cy: 30, rx: 235, ry: 165, phase: 1.4, layers: 3 },
-];
+function buildGraticulePath(fixed: number, mode: 'a' | 'b', radius: number): string {
+  const segments: string[] = [];
+  for (let index = 0; index < GRID_SAMPLES; index += 1) {
+    const t = -1 + (2 * index) / (GRID_SAMPLES - 1);
+    const varying = sampleInfiniteAxis(t);
+    const point =
+      mode === 'a'
+        ? projectPair(fixed, varying, radius)
+        : projectPair(varying, fixed, radius);
+    segments.push(`${index === 0 ? 'M' : 'L'} ${point.dx.toFixed(1)} ${point.dy.toFixed(1)}`);
+  }
+  return segments.join(' ');
+}
+
+const GRATICULE_PATHS = GRID_VALUES.flatMap((value) => [
+  {
+    key: `a-${value}`,
+    d: buildGraticulePath(value, 'a', MAP_RADIUS),
+    major: Math.abs(value) === 0.25 || Math.abs(value) === 1 || Math.abs(value) === 4,
+  },
+  {
+    key: `b-${value}`,
+    d: buildGraticulePath(value, 'b', MAP_RADIUS),
+    major: Math.abs(value) === 0.25 || Math.abs(value) === 1 || Math.abs(value) === 4,
+  },
+]);
 
 function MapChart({ dimX, dimY }: { dimX: Dimension; dimY: Dimension }) {
-  const axisTicksX = [-700, -600, -500, -400, -300, -200, -100, 100, 200, 300, 400, 500, 600, 700];
-  const axisTicksY = [-600, -500, -400, -300, -200, -100, 100, 200, 300, 400, 500, 600];
+  const xTicks = GRID_VALUES.filter((value) => Math.abs(value) <= 8).map((value) => ({
+    value,
+    point: projectPair(value, 0, MAP_RADIUS),
+  }));
+  const yTicks = GRID_VALUES.filter((value) => Math.abs(value) <= 8).map((value) => ({
+    value,
+    point: projectPair(0, value, MAP_RADIUS),
+  }));
+
   return (
     <svg
       className="map-svg"
-      viewBox="-820 -700 1640 1400"
-      width={1640}
-      height={1400}
-      style={{ left: -820, top: -700 }}
+      viewBox="-680 -520 1360 1040"
+      width={1360}
+      height={1040}
+      style={{ left: -680, top: -520 }}
       aria-label="2D 投影地图"
     >
-      {MAP_CONTOURS.map((contour, contourIndex) =>
-        Array.from({ length: contour.layers }, (_, layerIndex) => {
-          const scale = 1 - layerIndex * 0.2;
-          const d = contourPath(
-            contour.cx,
-            contour.cy,
-            contour.rx * scale,
-            contour.ry * scale,
-            contour.phase + layerIndex * 0.3,
-          );
-          const opacity = 0.13 - layerIndex * 0.025;
-          return (
-            <path
-              key={`${contourIndex}-${layerIndex}`}
-              d={d}
-              fill="none"
-              stroke={`rgba(190, 203, 197, ${opacity})`}
-              strokeWidth={layerIndex === 0 ? 1.05 : 0.8}
-            />
-          );
-        }),
-      )}
-
-      {axisTicksX.map((x) => (
-        <line
-          key={`tx-${x}`}
-          x1={x}
-          y1={-3.5}
-          x2={x}
-          y2={3.5}
-          stroke="rgba(202, 214, 208, 0.22)"
-          strokeWidth="1"
-        />
-      ))}
-      {axisTicksY.map((y) => (
-        <line
-          key={`ty-${y}`}
-          x1={-3.5}
-          y1={y}
-          x2={3.5}
-          y2={y}
-          stroke="rgba(202, 214, 208, 0.22)"
-          strokeWidth="1"
-        />
-      ))}
+      <g className="projection-grid">
+        {GRATICULE_PATHS.map((path) => (
+          <path
+            key={path.key}
+            d={path.d}
+            fill="none"
+            stroke={
+              path.major
+                ? 'rgba(205, 220, 213, 0.22)'
+                : 'rgba(205, 220, 213, 0.12)'
+            }
+            strokeWidth={path.major ? 1 : 0.8}
+          />
+        ))}
+      </g>
 
       <line
-        x1={-780}
+        x1={-MAP_RADIUS}
         y1={0}
-        x2={780}
+        x2={MAP_RADIUS}
         y2={0}
-        stroke="rgba(202, 214, 208, 0.18)"
-        strokeWidth="1"
-        strokeDasharray="3 8"
+        stroke="rgba(216, 228, 222, 0.42)"
+        strokeWidth="1.1"
       />
       <line
         x1={0}
-        y1={-620}
+        y1={-MAP_RADIUS}
         x2={0}
-        y2={620}
-        stroke="rgba(202, 214, 208, 0.18)"
-        strokeWidth="1"
-        strokeDasharray="3 8"
+        y2={MAP_RADIUS}
+        stroke="rgba(216, 228, 222, 0.42)"
+        strokeWidth="1.1"
       />
 
-      <path d="M 780 0 l -10 -5 v 10 z" fill="rgba(202, 214, 208, 0.5)" />
-      <path d="M 0 -620 l -5 10 h 10 z" fill="rgba(202, 214, 208, 0.5)" />
-
-      <g transform="translate(0 -410)">
+      {xTicks.map(({ value, point }) => (
         <line
-          x1={0}
-          y1={0}
-          x2={0}
-          y2={-26}
-          stroke="rgba(202, 214, 208, 0.26)"
+          key={`tx-${value}`}
+          x1={point.dx}
+          y1={-3.5}
+          x2={point.dx}
+          y2={3.5}
+          stroke="rgba(210, 223, 217, 0.48)"
           strokeWidth="1"
         />
+      ))}
+      {yTicks.map(({ value, point }) => (
+        <line
+          key={`ty-${value}`}
+          x1={-3.5}
+          y1={point.dy}
+          x2={3.5}
+          y2={point.dy}
+          stroke="rgba(210, 223, 217, 0.48)"
+          strokeWidth="1"
+        />
+      ))}
+
+      <path d={`M ${MAP_RADIUS} 0 l -10 -5 v 10 z`} fill="rgba(216, 228, 222, 0.62)" />
+      <path d={`M 0 ${-MAP_RADIUS} l -5 10 h 10 z`} fill="rgba(216, 228, 222, 0.62)" />
+
+      <g transform={`translate(0 ${-MAP_RADIUS})`}>
         <text
-          x={8}
-          y={4}
-          fontSize="11"
+          x={9}
+          y={5}
+          fontSize="15"
           fontWeight="600"
-          fill="rgba(202, 214, 208, 0.52)"
+          fill="rgba(231, 238, 235, 0.76)"
           style={{ pointerEvents: 'none', userSelect: 'none' }}
         >
           ∞
@@ -270,7 +258,7 @@ function MapChart({ dimX, dimY }: { dimX: Dimension; dimY: Dimension }) {
           y1={0}
           x2={8}
           y2={0}
-          stroke="rgba(214, 226, 220, 0.5)"
+          stroke="rgba(214, 226, 220, 0.55)"
           strokeWidth="1"
         />
         <line
@@ -278,15 +266,15 @@ function MapChart({ dimX, dimY }: { dimX: Dimension; dimY: Dimension }) {
           y1={-8}
           x2={0}
           y2={8}
-          stroke="rgba(214, 226, 220, 0.5)"
+          stroke="rgba(214, 226, 220, 0.55)"
           strokeWidth="1"
         />
-        <circle cx={0} cy={0} r={2.2} fill="rgba(220, 231, 225, 0.78)" />
+        <circle cx={0} cy={0} r={2.4} fill="rgba(230, 238, 234, 0.9)" />
         <text
           x={12}
-          y={18}
-          fontSize="9.5"
-          fill="rgba(190, 204, 197, 0.52)"
+          y={21}
+          fontSize="13"
+          fill="rgba(218, 229, 223, 0.82)"
           style={{ pointerEvents: 'none', userSelect: 'none' }}
         >
           原点 · 大值汇聚
@@ -294,43 +282,43 @@ function MapChart({ dimX, dimY }: { dimX: Dimension; dimY: Dimension }) {
       </g>
 
       <text
-        x={764}
+        x={MAP_RADIUS + 28}
         y={-14}
-        textAnchor="end"
-        fontSize="12"
+        textAnchor="start"
+        fontSize="17"
         fontWeight="600"
-        fill="rgba(226, 234, 230, 0.86)"
+        fill="rgba(242, 246, 244, 0.98)"
         style={{ pointerEvents: 'none', userSelect: 'none' }}
       >
         X · {dimX.name} +
       </text>
       <text
-        x={-764}
+        x={-MAP_RADIUS - 28}
         y={-14}
-        textAnchor="start"
-        fontSize="11"
-        fill="rgba(187, 201, 194, 0.46)"
+        textAnchor="end"
+        fontSize="15"
+        fill="rgba(210, 220, 215, 0.78)"
         style={{ pointerEvents: 'none', userSelect: 'none' }}
       >
         X · {dimX.name} −
       </text>
       <text
-        x={-540}
-        y={-420}
+        x={-MAP_RADIUS - 28}
+        y={-MAP_RADIUS + 4}
         textAnchor="start"
-        fontSize="12"
+        fontSize="17"
         fontWeight="600"
-        fill="rgba(226, 234, 230, 0.86)"
+        fill="rgba(242, 246, 244, 0.98)"
         style={{ pointerEvents: 'none', userSelect: 'none' }}
       >
         Y · {dimY.name} +
       </text>
       <text
-        x={-540}
-        y={430}
+        x={-MAP_RADIUS - 28}
+        y={MAP_RADIUS + 4}
         textAnchor="start"
-        fontSize="11"
-        fill="rgba(187, 201, 194, 0.46)"
+        fontSize="15"
+        fill="rgba(210, 220, 215, 0.78)"
         style={{ pointerEvents: 'none', userSelect: 'none' }}
       >
         Y · {dimY.name} −
@@ -346,6 +334,7 @@ function TextMarkerView({
   dimY,
   selected,
   highlighted,
+  labelScale,
   onPointerDown,
   onHover,
 }: {
@@ -355,6 +344,7 @@ function TextMarkerView({
   dimY: Dimension;
   selected: boolean;
   highlighted: boolean;
+  labelScale: number;
   onPointerDown: (event: ReactPointerEvent<HTMLDivElement>, text: TextItem) => void;
   onHover: (textId: string | null) => void;
 }) {
@@ -362,7 +352,11 @@ function TextMarkerView({
   let labelPos: 'right' | 'left' | 'below' | 'above' = 'right';
   if (point.atInfinity) labelPos = 'above';
   else if (point.rho < 0.02) labelPos = 'below';
-  else if (point.rho < 0.35) labelPos = point.dx < 0 ? 'left' : 'right';
+  else if (point.rho < 0.35) {
+    const mostlyHorizontal = Math.abs(point.dx) >= Math.abs(point.dy) * 2.2;
+    if (mostlyHorizontal) labelPos = point.dx < 0 ? 'left' : 'right';
+    else labelPos = point.dy < 0 ? 'above' : 'below';
+  }
   else if (point.dy > MAP_RADIUS * 0.82) labelPos = 'above';
   else if (point.dy < -MAP_RADIUS * 0.82) labelPos = 'below';
   else if (point.dx < -MAP_RADIUS * 0.28) labelPos = 'left';
@@ -378,13 +372,18 @@ function TextMarkerView({
       onPointerEnter={() => onHover(text.id)}
       onPointerLeave={() => onHover(null)}
     >
-      <span className="marker-halo" style={{ background: color }} />
-      <span className="marker-dot" style={{ background: color }} />
-      <div className={`marker-label pos-${labelPos}`}>
-        <div className="marker-title">{text.title || '未命名文本'}</div>
-        <div className="marker-meta">
-          {dimX.name} {formatValue(point.a)} · {dimY.name} {formatValue(point.b)}
-          {point.atInfinity ? ' · ∞' : ''}
+      <div
+        className="marker-inner"
+        style={{ transform: `scale(${labelScale})` }}
+      >
+        <span className="marker-halo" style={{ background: color }} />
+        <span className="marker-dot" style={{ background: color }} />
+        <div className={`marker-label pos-${labelPos}`}>
+          <div className="marker-title">{text.title || '未命名文本'}</div>
+          <div className="marker-meta">
+            {dimX.name} {formatValue(point.a)} · {dimY.name} {formatValue(point.b)}
+            {point.atInfinity ? ' · ∞' : ''}
+          </div>
         </div>
       </div>
     </div>
@@ -396,12 +395,14 @@ function AnchorPinView({
   dimX,
   dimY,
   selected,
+  labelScale,
   onPointerDown,
 }: {
   agent: AgentAnchor;
   dimX: Dimension;
   dimY: Dimension;
   selected: boolean;
+  labelScale: number;
   onPointerDown: (event: ReactPointerEvent<HTMLDivElement>, agent: AgentAnchor) => void;
 }) {
   return (
@@ -413,13 +414,18 @@ function AnchorPinView({
       onPointerDown={(event) => onPointerDown(event, agent)}
       aria-label={`${agent.name} 访问锚点`}
     >
-      <span className="anchor-hit" />
-      <span className="anchor-orb" aria-hidden="true" />
-      <div className="anchor-label">
-        <span className="anchor-name">{agent.name}</span>
-        <span className="anchor-pair">
-          {dimX.name} × {dimY.name}
-        </span>
+      <div
+        className="anchor-inner"
+        style={{ transform: `scale(${labelScale})` }}
+      >
+        <span className="anchor-hit" />
+        <span className="anchor-orb" aria-hidden="true" />
+        <div className="anchor-label">
+          <span className="anchor-name">{agent.name}</span>
+          <span className="anchor-pair">
+            {dimX.name} × {dimY.name}
+          </span>
+        </div>
       </div>
     </div>
   );
@@ -752,8 +758,7 @@ export default function App() {
   };
 
   const recallRows = selectedAgent ? computeAnchorRecall(state, selectedAgent) : [];
-  const minorGrid = Math.max(18, 60 * viewport.zoom);
-  const majorGrid = Math.max(72, 240 * viewport.zoom);
+  const labelScale = 1 / viewport.zoom;
 
   return (
     <div className="app">
@@ -763,13 +768,6 @@ export default function App() {
         onPointerDown={handlePanPointerDown}
         onWheel={handleWheel}
       >
-        <div
-          className="canvas-grid"
-          style={{
-            backgroundSize: `${majorGrid}px ${majorGrid}px, ${majorGrid}px ${majorGrid}px, ${minorGrid}px ${minorGrid}px, ${minorGrid}px ${minorGrid}px`,
-            backgroundPosition: `${viewport.x}px ${viewport.y}px`,
-          }}
-        />
         <div
           className="world"
           style={{
@@ -789,6 +787,7 @@ export default function App() {
               dimY={axisDimY}
               selected={selection?.kind === 'text' && selection.id === text.id}
               highlighted={highlightTextId === text.id}
+              labelScale={labelScale}
               onPointerDown={startDragText}
               onHover={setHoverTextId}
             />
@@ -807,6 +806,7 @@ export default function App() {
                 state.dimensions[1]
               }
               selected={selection?.kind === 'agent' && selection.id === agent.id}
+              labelScale={labelScale}
               onPointerDown={startDragAnchor}
             />
           ))}
@@ -881,7 +881,7 @@ export default function App() {
         <div className="legend-title">2D 投影规则</div>
         <div className="legend-formula">ρ = R / (1 + √(a² + b²)) · θ = atan2(b, a)</div>
         <div className="legend-note">
-          (0, 0) → ∞ 边界 · ±大数 → 原点附近 · 每次只映射这两个坐标，其余维度只显示数值
+          曲线网格由映射逐点计算 · (0, 0) → ∞ 边界 · ±大数 → 原点附近 · 只映射这两个坐标
         </div>
       </div>
 
@@ -927,7 +927,7 @@ export default function App() {
                 <code>atan2(b, a)</code>
               </div>
               <div className="formula-foot">
-                (0, 0) → 边界 ∞；+大数 / -大数 → 原点附近；每次只映射 2 个坐标
+                (0, 0) → 边界 ∞；+大数 / -大数 → 原点附近；拖动用逆映射改坐标；网格按此式计算
               </div>
             </div>
 
