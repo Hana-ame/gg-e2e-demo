@@ -55,12 +55,12 @@ import {
 function computeViewportMetrics(width: number, height: number): ViewportMetrics {
   const safeW = Math.max(320, width);
   const safeH = Math.max(320, height);
-  const desktopInspectorInset = safeW > 1100 ? 392 : safeW > 820 ? 346 : 0;
+  const desktopInspectorInset = safeW > 1280 ? 448 : safeW > 1100 ? 404 : safeW > 820 ? 368 : 0;
   const visibleW = Math.max(300, safeW - desktopInspectorInset);
   const visibleH = safeW <= 820 ? Math.max(240, safeH - Math.min(safeH * 0.46, 420) - 20) : safeH;
   const cx = visibleW / 2;
   const cy = visibleH / 2;
-  const baseScale = Math.min(BASE_FOCAL_SCALE, Math.min(visibleW, visibleH) * 0.36);
+  const baseScale = Math.min(BASE_FOCAL_SCALE, Math.min(visibleW, visibleH) * 0.4);
   return { width: safeW, height: safeH, cx, cy, baseScale };
 }
 
@@ -295,13 +295,13 @@ function MapChart({
 
       {grid.origin.visible && inScreen(grid.origin.x, grid.origin.y) && (
         <g transform={`translate(${grid.origin.x.toFixed(1)} ${grid.origin.y.toFixed(1)})`}>
-          <line x1={-6} y1={0} x2={6} y2={0} stroke="rgba(222, 234, 228, 0.52)" strokeWidth={1} />
-          <line x1={0} y1={-6} x2={0} y2={6} stroke="rgba(222, 234, 228, 0.52)" strokeWidth={1} />
+          <line x1={-8} y1={0} x2={8} y2={0} stroke="rgba(222, 234, 228, 0.52)" strokeWidth={1.3} />
+          <line x1={0} y1={-8} x2={0} y2={8} stroke="rgba(222, 234, 228, 0.52)" strokeWidth={1.3} />
           <text
-            x={9}
-            y={4}
-            fontSize="11"
-            fill="rgba(202, 216, 209, 0.62)"
+            x={12}
+            y={5}
+            fontSize="15"
+            fill="rgba(202, 216, 209, 0.72)"
             style={{ pointerEvents: 'none', userSelect: 'none' }}
           >
             原点 (±大数)
@@ -314,17 +314,17 @@ function MapChart({
           <circle
             cx={0}
             cy={0}
-            r={4.5}
+            r={6}
             fill="none"
             stroke="rgba(222, 234, 228, 0.58)"
-            strokeWidth={1.1}
+            strokeWidth={1.4}
           />
           <text
-            x={9}
-            y={4}
-            fontSize="11.5"
+            x={12}
+            y={5}
+            fontSize="16"
             fontWeight="600"
-            fill="rgba(220, 232, 226, 0.72)"
+            fill="rgba(220, 232, 226, 0.82)"
             style={{ pointerEvents: 'none', userSelect: 'none' }}
           >
             ∞ (0, 0)
@@ -336,10 +336,10 @@ function MapChart({
         item.visible && inScreen(item.x, item.y) ? (
           <text
             key={item.key}
-            x={item.x + 8}
-            y={item.y - 6}
-            fontSize="11"
-            fill="rgba(198, 213, 206, 0.54)"
+            x={item.x + 10}
+            y={item.y - 8}
+            fontSize="14.5"
+            fill="rgba(198, 213, 206, 0.68)"
             style={{ pointerEvents: 'none', userSelect: 'none' }}
           >
             {item.label}
@@ -351,10 +351,10 @@ function MapChart({
         item.visible && inScreen(item.x, item.y) ? (
           <text
             key={item.key}
-            x={item.x + 6}
-            y={item.y + 12}
-            fontSize="10"
-            fill="rgba(182, 198, 191, 0.42)"
+            x={item.x + 8}
+            y={item.y + 14}
+            fontSize="12.5"
+            fill="rgba(182, 198, 191, 0.56)"
             style={{ pointerEvents: 'none', userSelect: 'none' }}
           >
             {item.label}
@@ -389,7 +389,7 @@ function TextMarkerView({
   if (!point.visible) return null;
 
   const color = markerColorForText(text.id);
-  const labelPos: 'right' | 'left' = point.x > metrics.width - 260 ? 'left' : 'right';
+  const labelPos: 'right' | 'left' = point.x > metrics.width - 330 ? 'left' : 'right';
 
   return (
     <div

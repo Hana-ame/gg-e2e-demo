@@ -88,7 +88,7 @@ export type PairProjection = ScreenProjection & {
 
 export const STORAGE_KEY = 'text-recall-map-v2';
 export const SPHERE_SCALE = 1;
-export const BASE_FOCAL_SCALE = 300;
+export const BASE_FOCAL_SCALE = 340;
 export const MIN_ZOOM = 0.25;
 export const MAX_ZOOM = 8;
 export const MAX_COORDINATE = 100000;
