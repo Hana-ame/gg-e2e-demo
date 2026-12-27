@@ -109,6 +109,14 @@ export const DIMENSION_COLORS = [
   '#a8a29e',
 ];
 
+/** Unlimited axes: reuse the low-saturation palette first, then golden-angle hues. */
+export function dimensionColorAt(index: number): string {
+  if (index >= 0 && index < DIMENSION_COLORS.length) return DIMENSION_COLORS[index];
+  const safeIndex = Math.max(0, Math.floor(index));
+  const hue = Math.round((safeIndex * 137.508 + 30) % 360);
+  return `hsl(${hue} 18% 64%)`;
+}
+
 const TEXT_MARKER_COLORS = [
   '#c4d0ca',
   '#cbbfa6',
@@ -618,6 +626,87 @@ export function ensureDistinctPair(dimensions: Dimension[], dimX: string, dimY: 
   return { dimX: safeX, dimY: safeY };
 }
 
+/** Append an axis (capped only by browser storage), backfilling 0 (= ∞) for every text. */
+export function addDimensionToState(state: CanvasState, dimension: Dimension): CanvasState {
+  if (state.dimensions.some((dim) => dim.id === dimension.id || dim.name === dimension.name)) {
+    return state;
+  }
+  return {
+    ...state,
+    dimensions: [...state.dimensions, dimension],
+    texts: state.texts.map((text) => ({
+      ...text,
+      values: { ...text.values, [dimension.id]: 0 },
+    })),
+  };
+}
+
+export type ScreenClusterPoint = {
+  id: string;
+  x: number;
+  y: number;
+};
+
+export type ScreenCluster = {
+  /** Representative screen position (first point in the cluster). */
+  x: number;
+  y: number;
+  ids: string[];
+};
+
+/**
+ * Group points that collide on screen (e.g. thousands of texts at (0,0)/∞).
+ * A spatial hash keeps this near O(n) instead of comparing every pair.
+ */
+export function clusterScreenPoints(
+  points: ScreenClusterPoint[],
+  radiusPx = 12,
+): ScreenCluster[] {
+  const radius = Math.max(0, Number.isFinite(radiusPx) ? radiusPx : 0);
+  const cell = Math.max(1, radius);
+  const buckets = new Map<string, number[]>();
+  const clusters: ScreenCluster[] = [];
+
+  const bucketKey = (cx: number, cy: number) => `${cx},${cy}`;
+
+  for (const point of points) {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) continue;
+    const cx = Math.floor(point.x / cell);
+    const cy = Math.floor(point.y / cell);
+    let bestIndex = -1;
+    let bestDistance = Number.POSITIVE_INFINITY;
+
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const bucket = buckets.get(bucketKey(cx + dx, cy + dy));
+        if (!bucket) continue;
+        for (const clusterIndex of bucket) {
+          const cluster = clusters[clusterIndex];
+          const distance = Math.hypot(cluster.x - point.x, cluster.y - point.y);
+          if (distance <= radius + 1e-6 && distance < bestDistance) {
+            bestIndex = clusterIndex;
+            bestDistance = distance;
+          }
+        }
+      }
+    }
+
+    if (bestIndex >= 0) {
+      clusters[bestIndex].ids.push(point.id);
+      continue;
+    }
+
+    const clusterIndex = clusters.length;
+    clusters.push({ x: point.x, y: point.y, ids: [point.id] });
+    const key = bucketKey(cx, cy);
+    const bucket = buckets.get(key);
+    if (bucket) bucket.push(clusterIndex);
+    else buckets.set(key, [clusterIndex]);
+  }
+
+  return clusters;
+}
+
 export type AnchorRecallRow = {
   text: TextItem;
   a: number;
@@ -672,7 +761,7 @@ export function normalizeState(raw: unknown): CanvasState {
     const color =
       typeof item.color === 'string' && item.color
         ? item.color
-        : DIMENSION_COLORS[dimensions.length % DIMENSION_COLORS.length];
+        : dimensionColorAt(dimensions.length);
     seenDimIds.add(id);
     dimensions.push({ id, name, color });
   }

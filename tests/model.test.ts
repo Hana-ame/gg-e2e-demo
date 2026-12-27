@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  addDimensionToState,
   cameraLookingAt,
+  clusterScreenPoints,
   computeAnchorRecall,
   createDefaultState,
   createInitialCamera,
+  dimensionColorAt,
   ensureDistinctPair,
   formatValue,
   inversePair,
@@ -219,4 +222,57 @@ test('value formatting stays short and readable', () => {
   assert.equal(formatValue(8.5), '8.5');
   assert.equal(roundValue(-0.0001), 0);
   assert.equal(typeof loadState, 'function');
+});
+
+test('thousands of (0,0)/∞ texts collapse into one screen cluster', () => {
+  const points = Array.from({ length: 5000 }, (_, index) => ({
+    id: `t-${index}`,
+    x: 450,
+    y: 400,
+  }));
+  const clusters = clusterScreenPoints(points, 12);
+  assert.equal(clusters.length, 1);
+  assert.equal(clusters[0].ids.length, 5000);
+  assert.equal(clusters[0].x, 450);
+  assert.equal(clusters[0].y, 400);
+});
+
+test('cluster radius keeps separated points apart and groups nearby points', () => {
+  const points = [
+    { id: 'a', x: 100, y: 100 },
+    { id: 'b', x: 120, y: 100 },
+    { id: 'c', x: 400, y: 400 },
+  ];
+  assert.equal(clusterScreenPoints(points, 10).length, 3);
+  const grouped = clusterScreenPoints(points, 24);
+  assert.equal(grouped.length, 2);
+  assert.deepEqual(grouped[0].ids, ['a', 'b']);
+  assert.deepEqual(grouped[1].ids, ['c']);
+});
+
+test('axes are unlimited: new dimensions backfill 0 on every text and colors extend', () => {
+  let state = createDefaultState();
+  const originalTextCount = state.texts.length;
+  for (let index = 0; index < 36; index += 1) {
+    state = addDimensionToState(state, {
+      id: `extra-${index}`,
+      name: `额外 ${index}`,
+      color: dimensionColorAt(state.dimensions.length),
+    });
+  }
+  assert.equal(state.dimensions.length, 41);
+  for (const text of state.texts) {
+    assert.equal(text.values['extra-0'], 0);
+    assert.equal(text.values['extra-35'], 0);
+  }
+  assert.equal(state.texts.length, originalTextCount);
+  assert.notEqual(dimensionColorAt(0), dimensionColorAt(30));
+  assert.notEqual(dimensionColorAt(30), dimensionColorAt(31));
+
+  const duplicate = addDimensionToState(state, {
+    id: 'extra-0',
+    name: '重复',
+    color: '#fff',
+  });
+  assert.equal(duplicate, state);
 });

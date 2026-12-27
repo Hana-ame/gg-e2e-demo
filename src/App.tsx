@@ -17,15 +17,17 @@ import {
   X,
 } from 'lucide-react';
 import {
+  addDimensionToState,
   BASE_FOCAL_SCALE,
   cameraLookingAt,
   clampZoom,
+  clusterScreenPoints,
   computeAnchorRecall,
   createAgentAnchor,
   createDefaultState,
   createEmptyText,
   createInitialCamera,
-  DIMENSION_COLORS,
+  dimensionColorAt,
   ensureDistinctPair,
   formatValue,
   getValue,
@@ -129,15 +131,25 @@ function EditableNumber({
 /* ---------- collision-free label placement on the map ---------- */
 
 type LabelOffset = { dx: number; dy: number };
-type LabelBox = { x: number; y: number; w: number; h: number };
+type LabelBox = { key?: string; x: number; y: number; w: number; h: number; _visit?: number };
 type LabelItem = {
   key: string;
-  kind: 'text' | 'anchor';
+  kind: 'text' | 'anchor' | 'cluster';
   x: number;
   y: number;
   w: number;
   h: number;
+  /** Lower numbers are placed first. */
+  priority?: number;
 };
+
+const CLUSTER_RADIUS = 12;
+const DENSE_CLUSTER_RADII = [24, 36, 48, 64];
+const MAX_MAP_MARKERS = 700;
+const MAX_MAP_LABELS = 240;
+const MAP_MARKER_MARGIN = 48;
+const LABEL_INDEX_CELL = 88;
+const MAX_CLUSTER_LIST_ROWS = 60;
 
 const CJK_CHAR = /[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
 
@@ -164,43 +176,110 @@ function estimateAnchorLabelWidth(agent: AgentAnchor, dimX: Dimension, dimY: Dim
   return Math.min(286, Math.max(156, nameWidth + pairWidth + 36));
 }
 
+function clusterLabelCopy(count: number, atInfinity: boolean, selectedTitle?: string | null) {
+  const title = selectedTitle
+    ? `已选：${selectedTitle}`
+    : atInfinity
+      ? `∞ (0,0) · ${count} 个文本`
+      : `重合点 · ${count} 个文本`;
+  const meta = `点击查看列表`;
+  return { title, meta };
+}
+
+function estimateClusterLabelWidth(count: number, atInfinity: boolean, selectedTitle?: string | null): number {
+  const { title, meta } = clusterLabelCopy(count, atInfinity, selectedTitle);
+  const titleWidth = estimateLineWidth(title, 16);
+  const metaWidth = estimateLineWidth(meta, 12.5);
+  return Math.min(292, Math.max(150, Math.max(titleWidth, metaWidth) + 26));
+}
+
+function isWithinMarkerBounds(x: number, y: number, metrics: ViewportMetrics): boolean {
+  return (
+    x >= -MAP_MARKER_MARGIN &&
+    x <= metrics.width + MAP_MARKER_MARGIN &&
+    y >= -MAP_MARKER_MARGIN &&
+    y <= metrics.height + MAP_MARKER_MARGIN
+  );
+}
+
 function clampNum(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+class LabelSpatialIndex {
+  private readonly cell: number;
+  private readonly buckets = new Map<string, LabelBox[]>();
+  private visit = 0;
+
+  constructor(cell: number) {
+    this.cell = cell;
+  }
+
+  insert(box: LabelBox): void {
+    const x0 = Math.floor(box.x / this.cell);
+    const x1 = Math.floor((box.x + box.w) / this.cell);
+    const y0 = Math.floor(box.y / this.cell);
+    const y1 = Math.floor((box.y + box.h) / this.cell);
+    for (let cx = x0; cx <= x1; cx += 1) {
+      for (let cy = y0; cy <= y1; cy += 1) {
+        const key = `${cx},${cy}`;
+        const bucket = this.buckets.get(key);
+        if (bucket) bucket.push(box);
+        else this.buckets.set(key, [box]);
+      }
+    }
+  }
+
+  forEachNear(rect: LabelBox, callback: (box: LabelBox) => void): void {
+    this.visit += 1;
+    const stamp = this.visit;
+    const x0 = Math.floor(rect.x / this.cell);
+    const x1 = Math.floor((rect.x + rect.w) / this.cell);
+    const y0 = Math.floor(rect.y / this.cell);
+    const y1 = Math.floor((rect.y + rect.h) / this.cell);
+    for (let cx = x0; cx <= x1; cx += 1) {
+      for (let cy = y0; cy <= y1; cy += 1) {
+        const bucket = this.buckets.get(`${cx},${cy}`);
+        if (!bucket) continue;
+        for (const box of bucket) {
+          if (box._visit === stamp) continue;
+          box._visit = stamp;
+          callback(box);
+        }
+      }
+    }
+  }
+}
+
 function computeLabelPlacements(items: LabelItem[], metrics: ViewportMetrics): Map<string, LabelOffset> {
   const result = new Map<string, LabelOffset>();
-  const placed: LabelBox[] = [];
-  const pointBoxes = items.map((item) => ({
-    key: item.key,
-    x: item.x - 11,
-    y: item.y - 11,
-    w: 22,
-    h: 22,
-  }));
+  const placedIndex = new LabelSpatialIndex(LABEL_INDEX_CELL);
+  const pointIndex = new LabelSpatialIndex(LABEL_INDEX_CELL);
+  for (const item of items) {
+    pointIndex.insert({
+      key: item.key,
+      x: item.x - 11,
+      y: item.y - 11,
+      w: 22,
+      h: 22,
+    });
+  }
   const safeRight = metrics.cx * 2 - 10;
   const safeTop = 82;
   const safeBottom = metrics.height - 14;
 
-  const ordered = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
+  const ordered = [...items].sort(
+    (a, b) =>
+      (a.priority ?? 5) - (b.priority ?? 5) ||
+      a.y - b.y ||
+      a.x - b.x,
+  );
   for (const item of ordered) {
     const w = item.w;
     const h = item.h;
     const candidates: LabelOffset[] =
-      item.kind === 'text'
+      item.kind === 'anchor'
         ? [
-            { dx: 17, dy: -30 },
-            { dx: 17, dy: 14 },
-            { dx: -17 - w, dy: -30 },
-            { dx: -17 - w, dy: 14 },
-            { dx: -w / 2, dy: -h - 20 },
-            { dx: -w / 2, dy: 20 },
-            { dx: 54, dy: -h / 2 },
-            { dx: -54 - w, dy: -h / 2 },
-            { dx: -w / 2, dy: -h - 46 },
-            { dx: -w / 2, dy: 46 },
-          ]
-        : [
             { dx: 18, dy: -h / 2 },
             { dx: -18 - w, dy: -h / 2 },
             { dx: -w / 2, dy: 18 },
@@ -209,7 +288,30 @@ function computeLabelPlacements(items: LabelItem[], metrics: ViewportMetrics): M
             { dx: -44 - w, dy: -h - 8 },
             { dx: 44, dy: 8 },
             { dx: -44 - w, dy: 8 },
-          ];
+          ]
+        : item.kind === 'cluster'
+          ? [
+              { dx: 20, dy: -h / 2 },
+              { dx: -20 - w, dy: -h / 2 },
+              { dx: -w / 2, dy: 20 },
+              { dx: -w / 2, dy: -h - 20 },
+              { dx: 52, dy: -h - 8 },
+              { dx: -52 - w, dy: -h - 8 },
+              { dx: 52, dy: 8 },
+              { dx: -52 - w, dy: 8 },
+            ]
+          : [
+              { dx: 17, dy: -30 },
+              { dx: 17, dy: 14 },
+              { dx: -17 - w, dy: -30 },
+              { dx: -17 - w, dy: 14 },
+              { dx: -w / 2, dy: -h - 20 },
+              { dx: -w / 2, dy: 20 },
+              { dx: 54, dy: -h / 2 },
+              { dx: -54 - w, dy: -h / 2 },
+              { dx: -w / 2, dy: -h - 46 },
+              { dx: -w / 2, dy: 46 },
+            ];
 
     let best = candidates[0];
     let bestCost = Number.POSITIVE_INFINITY;
@@ -227,21 +329,21 @@ function computeLabelPlacements(items: LabelItem[], metrics: ViewportMetrics): M
       if (rect.y < safeTop) cost += 5000 + (safeTop - rect.y) * 30;
       if (rect.y + rect.h > safeBottom) cost += 5000 + (rect.y + rect.h - safeBottom) * 30;
 
-      for (const other of placed) {
+      placedIndex.forEachNear(rect, (other) => {
         const overlapX = Math.min(rect.x + rect.w, other.x + other.w) - Math.max(rect.x, other.x);
         const overlapY = Math.min(rect.y + rect.h, other.y + other.h) - Math.max(rect.y, other.y);
         if (overlapX > 0 && overlapY > 0) {
           cost += 20000 + overlapX * overlapY * 5;
         }
-      }
-      for (const pointBox of pointBoxes) {
-        if (pointBox.key === item.key) continue;
+      });
+      pointIndex.forEachNear(rect, (pointBox) => {
+        if (pointBox.key === item.key) return;
         const overlapX = Math.min(rect.x + rect.w, pointBox.x + pointBox.w) - Math.max(rect.x, pointBox.x);
         const overlapY = Math.min(rect.y + rect.h, pointBox.y + pointBox.h) - Math.max(rect.y, pointBox.y);
         if (overlapX > 0 && overlapY > 0) {
           cost += 1200 + overlapX * overlapY * 18;
         }
-      }
+      });
 
       if (cost < bestCost) {
         bestCost = cost;
@@ -250,7 +352,7 @@ function computeLabelPlacements(items: LabelItem[], metrics: ViewportMetrics): M
     }
 
     result.set(item.key, best);
-    placed.push({ x: item.x + best.dx, y: item.y + best.dy, w, h });
+    placedIndex.insert({ key: item.key, x: item.x + best.dx, y: item.y + best.dy, w, h });
   }
   return result;
 }
@@ -576,7 +678,7 @@ function TextMarkerView({
   dimY: Dimension;
   selected: boolean;
   highlighted: boolean;
-  placement: LabelOffset;
+  placement: LabelOffset | null;
   onPointerDown: (event: ReactPointerEvent<HTMLDivElement>, text: TextItem) => void;
   onHover: (textId: string | null) => void;
 }) {
@@ -596,13 +698,72 @@ function TextMarkerView({
       onPointerLeave={() => onHover(null)}
     >
       <span className="marker-dot" style={{ background: color }} />
-      <div className="marker-label" style={{ left: placement.dx, top: placement.dy }}>
-        <div className="marker-title">{text.title || '未命名文本'}</div>
-        <div className="marker-meta">
-          {dimX.name} {formatValue(point.a)} · {dimY.name} {formatValue(point.b)}
-          {point.atInfinity ? ' · ∞' : ''}
+      {placement && (
+        <div className="marker-label" style={{ left: placement.dx, top: placement.dy }}>
+          <div className="marker-title">{text.title || '未命名文本'}</div>
+          <div className="marker-meta">
+            {dimX.name} {formatValue(point.a)} · {dimY.name} {formatValue(point.b)}
+            {point.atInfinity ? ' · ∞' : ''}
+          </div>
         </div>
-      </div>
+      )}
+    </div>
+  );
+}
+
+function ClusterMarkerView({
+  ids,
+  x,
+  y,
+  atInfinity,
+  selected,
+  selectedTitle,
+  placement,
+  onSelect,
+  onHover,
+}: {
+  ids: string[];
+  x: number;
+  y: number;
+  atInfinity: boolean;
+  selected: boolean;
+  selectedTitle: string | null;
+  placement: LabelOffset | null;
+  onSelect: () => void;
+  onHover: (textId: string | null) => void;
+}) {
+  const copy = clusterLabelCopy(ids.length, atInfinity, selectedTitle);
+  const countLabel = ids.length > 999 ? '999+' : String(ids.length);
+
+  return (
+    <div
+      className={`map-cluster-marker${selected ? ' is-selected' : ''}`}
+      data-interactive
+      data-node-type="cluster"
+      style={{ left: x, top: y, zIndex: selected ? 43 : 26 }}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.stopPropagation();
+        onSelect();
+      }}
+      onPointerEnter={() => onHover(ids[0])}
+      onPointerLeave={() => onHover(null)}
+      role="button"
+      title={copy.title}
+      aria-label={`${copy.title}，${copy.meta}`}
+    >
+      <span className="cluster-badge">
+        <span className="cluster-badge-count">{countLabel}</span>
+      </span>
+      {placement && (
+        <div
+          className="marker-label cluster-label"
+          style={{ left: placement.dx, top: placement.dy }}
+        >
+          <div className="marker-title cluster-title">{copy.title}</div>
+          <div className="marker-meta">{copy.meta}</div>
+        </div>
+      )}
     </div>
   );
 }
@@ -625,7 +786,7 @@ function AnchorPinView({
   screenY: number;
   visible: boolean;
   selected: boolean;
-  placement: LabelOffset;
+  placement: LabelOffset | null;
   onPointerDown: (event: ReactPointerEvent<HTMLDivElement>, agent: AgentAnchor) => void;
 }) {
   if (!visible) return null;
@@ -641,12 +802,14 @@ function AnchorPinView({
     >
       <span className="anchor-hit" />
       <span className="anchor-orb" aria-hidden="true" />
-      <div className="anchor-label" style={{ left: placement.dx, top: placement.dy }}>
-        <span className="anchor-name">{agent.name}</span>
-        <span className="anchor-pair">
-          {dimX.name} × {dimY.name}
-        </span>
-      </div>
+      {placement && (
+        <div className="anchor-label" style={{ left: placement.dx, top: placement.dy }}>
+          <span className="anchor-name">{agent.name}</span>
+          <span className="anchor-pair">
+            {dimX.name} × {dimY.name}
+          </span>
+        </div>
+      )}
     </div>
   );
 }
@@ -654,6 +817,10 @@ function AnchorPinView({
 export default function App() {
   const [state, setState] = useState<CanvasState>(() => loadState());
   const [selection, setSelection] = useState<Selection>(null);
+  const [selectedClusterIds, setSelectedClusterIds] = useState<string[] | null>(null);
+  const [clusterQuery, setClusterQuery] = useState('');
+  const [clusterListLimit, setClusterListLimit] = useState(MAX_CLUSTER_LIST_ROWS);
+  const [recallLimit, setRecallLimit] = useState(50);
   const [camera, setCamera] = useState<Camera>(() => createInitialCamera());
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1440,
@@ -663,10 +830,34 @@ export default function App() {
   const [dimsOpen, setDimsOpen] = useState(false);
   const [newDimName, setNewDimName] = useState('');
   const canvasRef = useRef<HTMLDivElement>(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  // Debounced persistence keeps dragging/editing responsive with thousands of texts.
+  useEffect(() => {
+    const handle = window.setTimeout(() => saveState(state), 320);
+    return () => window.clearTimeout(handle);
+  }, [state]);
 
   useEffect(() => {
-    saveState(state);
-  }, [state]);
+    const flush = () => saveState(stateRef.current);
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('beforeunload', flush);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (selection) setSelectedClusterIds(null);
+  }, [selection]);
+
+  useEffect(() => {
+    if (!selectedClusterIds) return;
+    setClusterQuery('');
+    setClusterListLimit(MAX_CLUSTER_LIST_ROWS);
+  }, [selectedClusterIds]);
 
   useEffect(() => {
     const el = canvasRef.current;
@@ -692,10 +883,15 @@ export default function App() {
     [canvasSize.width, canvasSize.height],
   );
 
+  const textById = useMemo(
+    () => new Map(state.texts.map((text) => [text.id, text] as const)),
+    [state.texts],
+  );
   const selectedText =
-    selection?.kind === 'text' ? state.texts.find((text) => text.id === selection.id) ?? null : null;
+    selection?.kind === 'text' ? textById.get(selection.id) ?? null : null;
   const selectedAgent =
     selection?.kind === 'agent' ? state.agents.find((agent) => agent.id === selection.id) ?? null : null;
+  const selectedAgentId = selection?.kind === 'agent' ? selection.id : null;
   const axisDimX =
     state.dimensions.find((dim) => dim.id === state.view.dimX) ?? state.dimensions[0];
   const axisDimY =
@@ -720,21 +916,123 @@ export default function App() {
     [state.agents, camera, metrics],
   );
 
+  const clusterView = useMemo(() => {
+    const entries = projectedTexts.filter(
+      ({ point }) =>
+        point.visible && isWithinMarkerBounds(point.x, point.y, metrics),
+    );
+    const byId = new Map<string, (typeof projectedTexts)[number]>();
+    const points: { id: string; x: number; y: number }[] = [];
+    for (const entry of entries) {
+      byId.set(entry.text.id, entry);
+      points.push({ id: entry.text.id, x: entry.point.x, y: entry.point.y });
+    }
+
+    let clusters = clusterScreenPoints(points, CLUSTER_RADIUS);
+    if (clusters.length > MAX_MAP_MARKERS) {
+      for (const radius of DENSE_CLUSTER_RADII) {
+        clusters = clusterScreenPoints(points, radius);
+        if (clusters.length <= MAX_MAP_MARKERS) break;
+      }
+    }
+
+    return {
+      byId,
+      clusters: clusters.map((cluster) => ({
+        key:
+          cluster.ids.length === 1
+            ? `text:${cluster.ids[0]}`
+            : `cluster:${cluster.ids[0]}`,
+        x: cluster.x,
+        y: cluster.y,
+        ids: cluster.ids,
+        atInfinity: cluster.ids.every((id) => byId.get(id)?.point.atInfinity === true),
+      })),
+    };
+  }, [projectedTexts, metrics]);
+
+  const visibleClusters = useMemo(
+    () =>
+      clusterView.clusters.filter((cluster) =>
+        isWithinMarkerBounds(cluster.x, cluster.y, metrics),
+      ),
+    [clusterView.clusters, metrics],
+  );
+
+  const visibleAgents = useMemo(
+    () =>
+      projectedAgents.filter(
+        ({ proj }) => proj.visible && isWithinMarkerBounds(proj.x, proj.y, metrics),
+      ),
+    [projectedAgents, metrics],
+  );
+
+  const selectedClusterTexts = useMemo(() => {
+    if (!selectedClusterIds) return [] as TextItem[];
+    return selectedClusterIds
+      .map((id) => textById.get(id))
+      .filter((text): text is TextItem => Boolean(text));
+  }, [selectedClusterIds, textById]);
+
+  useEffect(() => {
+    if (selectedClusterIds && selectedClusterTexts.length === 0) {
+      setSelectedClusterIds(null);
+    }
+  }, [selectedClusterIds, selectedClusterTexts.length]);
+
+  const filteredClusterTexts = useMemo(() => {
+    const query = clusterQuery.trim().toLowerCase();
+    if (!query) return selectedClusterTexts;
+    return selectedClusterTexts.filter(
+      (text) =>
+        (text.title || '').toLowerCase().includes(query) ||
+        (text.body || '').toLowerCase().includes(query),
+    );
+  }, [selectedClusterTexts, clusterQuery]);
+
+  const showingCluster = !selectedText && !selectedAgent && selectedClusterTexts.length > 0;
+
   const labelLayout = useMemo(() => {
     const items: LabelItem[] = [];
-    for (const { text, point } of projectedTexts) {
-      if (!point.visible) continue;
+    const selectedId = selection?.kind === 'text' ? selection.id : null;
+    const hoverId = hoverTextId;
+    const openClusterFirst = selectedClusterIds?.[0];
+
+    for (const cluster of visibleClusters) {
+      if (cluster.ids.length === 1) {
+        const entry = clusterView.byId.get(cluster.ids[0]);
+        if (!entry) continue;
+        const { text, point } = entry;
+        items.push({
+          key: `text:${text.id}`,
+          kind: 'text',
+          x: point.x,
+          y: point.y,
+          w: estimateTextLabelWidth(text, point, axisDimX, axisDimY),
+          h: 62,
+          priority: selectedId === text.id ? 0 : hoverId === text.id ? 1 : 6,
+        });
+        continue;
+      }
+
+      const containsSelected = selectedId !== null && cluster.ids.includes(selectedId);
+      const containsHovered = hoverId !== null && cluster.ids.includes(hoverId);
+      const isOpenCluster =
+        openClusterFirst !== undefined && cluster.ids.includes(openClusterFirst);
+      const selectedTitle =
+        containsSelected && selectedText ? selectedText.title || '未命名文本' : null;
       items.push({
-        key: `text:${text.id}`,
-        kind: 'text',
-        x: point.x,
-        y: point.y,
-        w: estimateTextLabelWidth(text, point, axisDimX, axisDimY),
+        key: cluster.key,
+        kind: 'cluster',
+        x: cluster.x,
+        y: cluster.y,
+        w: estimateClusterLabelWidth(cluster.ids.length, cluster.atInfinity, selectedTitle),
         h: 62,
+        priority: containsSelected ? 0 : containsHovered || isOpenCluster ? 1 : 3,
       });
     }
-    for (const { agent, proj } of projectedAgents) {
-      if (!proj.visible) continue;
+
+    for (const { agent, proj } of visibleAgents) {
       const dimX =
         state.dimensions.find((dim) => dim.id === agent.dimX) ??
         state.dimensions[0];
@@ -748,46 +1046,57 @@ export default function App() {
         y: proj.y,
         w: estimateAnchorLabelWidth(agent, dimX, dimY),
         h: 32,
+        priority: selectedAgent?.id === agent.id ? 0 : 2,
       });
     }
-    return computeLabelPlacements(items, metrics);
-  }, [projectedTexts, projectedAgents, state.dimensions, axisDimX, axisDimY, metrics]);
+
+    let limited = items;
+    if (items.length > MAX_MAP_LABELS) {
+      limited = [...items]
+        .sort((a, b) => {
+          const byPriority = (a.priority ?? 5) - (b.priority ?? 5);
+          if (byPriority !== 0) return byPriority;
+          const da = Math.hypot(a.x - metrics.cx, a.y - metrics.cy);
+          const db = Math.hypot(b.x - metrics.cx, b.y - metrics.cy);
+          return da - db;
+        })
+        .slice(0, MAX_MAP_LABELS);
+    }
+
+    return {
+      placements: computeLabelPlacements(limited, metrics),
+      items: limited,
+    };
+  }, [
+    visibleClusters,
+    clusterView.byId,
+    visibleAgents,
+    state.dimensions,
+    axisDimX,
+    axisDimY,
+    metrics,
+    selection,
+    selectedText,
+    selectedAgent,
+    hoverTextId,
+    selectedClusterIds,
+  ]);
 
   const leaderLines = useMemo(() => {
     const lines: { key: string; x1: number; y1: number; x2: number; y2: number }[] = [];
-    const addLine = (key: string, px: number, py: number, width: number, height: number) => {
-      const placement = labelLayout.get(key);
-      if (!placement) return;
-      const rectX = px + placement.dx;
-      const rectY = py + placement.dy;
-      const nx = clampNum(px, rectX, rectX + width);
-      const ny = clampNum(py, rectY, rectY + height);
-      if (Math.hypot(px - nx, py - ny) > 19) {
-        lines.push({ key, x1: px, y1: py, x2: nx, y2: ny });
+    for (const item of labelLayout.items) {
+      const placement = labelLayout.placements.get(item.key);
+      if (!placement) continue;
+      const rectX = item.x + placement.dx;
+      const rectY = item.y + placement.dy;
+      const nx = clampNum(item.x, rectX, rectX + item.w);
+      const ny = clampNum(item.y, rectY, rectY + item.h);
+      if (Math.hypot(item.x - nx, item.y - ny) > 19) {
+        lines.push({ key: item.key, x1: item.x, y1: item.y, x2: nx, y2: ny });
       }
-    };
-    for (const { text, point } of projectedTexts) {
-      if (!point.visible) continue;
-      addLine(
-        `text:${text.id}`,
-        point.x,
-        point.y,
-        estimateTextLabelWidth(text, point, axisDimX, axisDimY),
-        62,
-      );
-    }
-    for (const { agent, proj } of projectedAgents) {
-      if (!proj.visible) continue;
-      const dimX =
-        state.dimensions.find((dim) => dim.id === agent.dimX) ??
-        state.dimensions[0];
-      const dimY =
-        state.dimensions.find((dim) => dim.id === agent.dimY) ??
-        state.dimensions[1];
-      addLine(`anchor:${agent.id}`, proj.x, proj.y, estimateAnchorLabelWidth(agent, dimX, dimY), 32);
     }
     return lines;
-  }, [projectedTexts, projectedAgents, state.dimensions, axisDimX, axisDimY, labelLayout]);
+  }, [labelLayout]);
 
   const stopDragListeners = (move: (event: PointerEvent) => void, up: () => void) => {
     const cleanup = () => {
@@ -835,7 +1144,10 @@ export default function App() {
         }
       },
       () => {
-        if (!moved) setSelection(null);
+        if (!moved) {
+          setSelection(null);
+          setSelectedClusterIds(null);
+        }
       },
     );
   };
@@ -953,8 +1265,15 @@ export default function App() {
     const text = createEmptyText(state.dimensions);
     setState((current) => ({ ...current, texts: [...current.texts, text] }));
     setSelection({ kind: 'text', id: text.id });
+    setSelectedClusterIds(null);
     setHoverTextId(null);
     focusSpherePoint(INFINITY_POLE);
+  };
+
+  const selectCluster = (ids: string[]) => {
+    setSelection(null);
+    setSelectedClusterIds(ids);
+    setHoverTextId(null);
   };
 
   const addAnchor = () => {
@@ -1028,16 +1347,12 @@ export default function App() {
   const addDimension = () => {
     const name = newDimName.trim();
     if (!name) return;
+    if (state.dimensions.some((dim) => dim.name === name)) return;
     const id = `dim-${Math.random().toString(36).slice(2, 10)}`;
-    const color = DIMENSION_COLORS[state.dimensions.length % DIMENSION_COLORS.length];
-    setState((current) => ({
-      ...current,
-      dimensions: [...current.dimensions, { id, name, color }],
-      texts: current.texts.map((text) => ({
-        ...text,
-        values: { ...text.values, [id]: 0 },
-      })),
-    }));
+    const color = dimensionColorAt(state.dimensions.length);
+    setState((current) =>
+      addDimensionToState(current, { id, name, color }),
+    );
     setNewDimName('');
   };
 
@@ -1074,12 +1389,21 @@ export default function App() {
     const fresh = createDefaultState();
     setState(normalizeState(fresh));
     setSelection(null);
+    setSelectedClusterIds(null);
+    setClusterQuery('');
     setHoverTextId(null);
     setCamera(createInitialCamera());
     setDimsOpen(false);
   };
 
-  const recallRows = selectedAgent ? computeAnchorRecall(state, selectedAgent) : [];
+  const recallRows = useMemo(
+    () => (selectedAgent ? computeAnchorRecall(state, selectedAgent) : []),
+    [selectedAgent, state.texts, state.view.dimX, state.view.dimY],
+  );
+
+  useEffect(() => {
+    setRecallLimit(50);
+  }, [selectedAgentId, state.view.dimX, state.view.dimY]);
 
   return (
     <div className="app">
@@ -1109,22 +1433,53 @@ export default function App() {
           ))}
         </svg>
 
-        {projectedTexts.map(({ text, point }) => (
-          <TextMarkerView
-            key={text.id}
-            text={text}
-            point={point}
-            dimX={axisDimX}
-            dimY={axisDimY}
-            selected={selection?.kind === 'text' && selection.id === text.id}
-            highlighted={highlightTextId === text.id}
-            placement={labelLayout.get(`text:${text.id}`) ?? { dx: 17, dy: -30 }}
-            onPointerDown={startDragText}
-            onHover={setHoverTextId}
-          />
-        ))}
+        {visibleClusters.map((cluster) => {
+          if (cluster.ids.length === 1) {
+            const entry = clusterView.byId.get(cluster.ids[0]);
+            if (!entry) return null;
+            const { text, point } = entry;
+            return (
+              <TextMarkerView
+                key={text.id}
+                text={text}
+                point={point}
+                dimX={axisDimX}
+                dimY={axisDimY}
+                selected={selection?.kind === 'text' && selection.id === text.id}
+                highlighted={highlightTextId === text.id}
+                placement={labelLayout.placements.get(`text:${text.id}`) ?? null}
+                onPointerDown={startDragText}
+                onHover={setHoverTextId}
+              />
+            );
+          }
 
-        {projectedAgents.map(({ agent, proj }) => (
+          const selectedInCluster =
+            selectedText !== null && cluster.ids.includes(selectedText.id);
+          const clusterIsOpen =
+            selectedClusterIds !== null &&
+            cluster.ids.includes(selectedClusterIds[0]);
+          return (
+            <ClusterMarkerView
+              key={cluster.key}
+              ids={cluster.ids}
+              x={cluster.x}
+              y={cluster.y}
+              atInfinity={cluster.atInfinity}
+              selected={selectedInCluster || clusterIsOpen}
+              selectedTitle={
+                selectedInCluster && selectedText
+                  ? selectedText.title || '未命名文本'
+                  : null
+              }
+              placement={labelLayout.placements.get(cluster.key) ?? null}
+              onSelect={() => selectCluster(cluster.ids)}
+              onHover={setHoverTextId}
+            />
+          );
+        })}
+
+        {visibleAgents.map(({ agent, proj }) => (
           <AnchorPinView
             key={agent.id}
             agent={agent}
@@ -1140,7 +1495,7 @@ export default function App() {
             screenY={proj.y}
             visible={proj.visible}
             selected={selection?.kind === 'agent' && selection.id === agent.id}
-            placement={labelLayout.get(`anchor:${agent.id}`) ?? { dx: 18, dy: -16 }}
+            placement={labelLayout.placements.get(`anchor:${agent.id}`) ?? null}
             onPointerDown={startDragAnchor}
           />
         ))}
@@ -1226,15 +1581,32 @@ export default function App() {
         <div className="inspector-head">
           <div>
             <div className="eyebrow">
-              {selectedText ? 'TEXT NODE' : selectedAgent ? 'ACCESS ANCHOR' : 'OVERVIEW'}
+              {selectedText
+                ? 'TEXT NODE'
+                : selectedAgent
+                  ? 'ACCESS ANCHOR'
+                  : showingCluster
+                    ? 'OVERLAP CLUSTER'
+                    : 'OVERVIEW'}
             </div>
-            <h2>{selectedText ? '文本节点' : selectedAgent ? '访问锚点' : '投影概览'}</h2>
+            <h2>
+              {selectedText
+                ? '文本节点'
+                : selectedAgent
+                  ? '访问锚点'
+                  : showingCluster
+                    ? '重合文本'
+                    : '投影概览'}
+            </h2>
           </div>
-          {selection && (
+          {(selection || selectedClusterIds) && (
             <button
               type="button"
               className="icon-btn"
-              onClick={() => setSelection(null)}
+              onClick={() => {
+                setSelection(null);
+                setSelectedClusterIds(null);
+              }}
               title="取消选中"
               aria-label="取消选中"
             >
@@ -1243,7 +1615,86 @@ export default function App() {
           )}
         </div>
 
-        {!selectedText && !selectedAgent && (
+        {showingCluster && (
+          <div className="inspector-body">
+            <p className="lead">
+              这组文本在当前投影下落到同一个屏幕点（(0,0) 汇聚在北极 ∞ 点时会大量重合）。地图只画一个带数量的聚合圆点，点开这里可取用簇内文本。
+            </p>
+            <div className="cluster-summary">
+              <b>{selectedClusterTexts.length}</b> 个重合文本 · {axisDimX.name} × {axisDimY.name}
+            </div>
+            <input
+              className="cluster-search-input"
+              type="text"
+              value={clusterQuery}
+              onChange={(event) => {
+                setClusterQuery(event.target.value);
+                setClusterListLimit(MAX_CLUSTER_LIST_ROWS);
+              }}
+              placeholder={`搜索 ${selectedClusterTexts.length} 个文本的标题或内容`}
+              aria-label="搜索重合文本"
+            />
+            <div className="section-title">
+              <span>簇内文本</span>
+              <span className="section-meta">
+                {filteredClusterTexts.length} / {selectedClusterTexts.length}
+              </span>
+            </div>
+            <div className="recall-list cluster-list">
+              {filteredClusterTexts.length === 0 && (
+                <div className="empty-note">
+                  {clusterQuery.trim() ? '没有匹配的文本。' : '簇内没有可显示的文本。'}
+                </div>
+              )}
+              {filteredClusterTexts.slice(0, clusterListLimit).map((text, index) => (
+                <button
+                  type="button"
+                  key={text.id}
+                  className="recall-row cluster-row"
+                  onClick={() => setSelection({ kind: 'text', id: text.id })}
+                  onPointerEnter={() => setHoverTextId(text.id)}
+                  onPointerLeave={() => setHoverTextId(null)}
+                >
+                  <div className="recall-row-top">
+                    <span className="recall-rank">
+                      {String(index + 1).padStart(2, '0')}
+                    </span>
+                    <span className="recall-title">
+                      {text.title || '未命名文本'}
+                    </span>
+                  </div>
+                  {text.body.trim() && (
+                    <span className="cluster-row-body">
+                      {text.body.trim().slice(0, 90)}
+                    </span>
+                  )}
+                  <div className="recall-pair">
+                    <span>
+                      <i style={{ background: axisDimX.color }} />
+                      {axisDimX.name} {formatValue(getValue(text, state.view.dimX))}
+                    </span>
+                    <span>
+                      <i style={{ background: axisDimY.color }} />
+                      {axisDimY.name} {formatValue(getValue(text, state.view.dimY))}
+                    </span>
+                    <span className="cluster-open-hint">点击查看 / 编辑</span>
+                  </div>
+                </button>
+              ))}
+            </div>
+            {filteredClusterTexts.length > clusterListLimit && (
+              <button
+                type="button"
+                className="btn ghost show-more-btn"
+                onClick={() => setClusterListLimit((value) => value + MAX_CLUSTER_LIST_ROWS)}
+              >
+                显示更多 · 已显示 {clusterListLimit} / {filteredClusterTexts.length}
+              </button>
+            )}
+          </div>
+        )}
+
+        {!selectedText && !selectedAgent && !showingCluster && (
           <div className="inspector-body">
             <p className="lead">
               选中的两个维度先球极化到单位球面，再按当前四元数视角实时球极投影到无边框 2D 平面；agent 仅以小锚点标记访问位置。
@@ -1332,6 +1783,9 @@ export default function App() {
               </div>
               <div className="hint-line">
                 <b>更多维度</b>：不进入坐标映射，只在右侧面板与召回列表里以数值显示。
+              </div>
+              <div className="hint-line">
+                <b>重合点</b>：落到同一屏幕点（尤其是 (0,0) → ∞）的文本会聚合成带数量的圆点；点击它可在右侧搜索并展开簇内文本。
               </div>
             </div>
 
@@ -1511,7 +1965,7 @@ export default function App() {
               {recallRows.length === 0 && (
                 <div className="empty-note">地图上还没有文本节点。</div>
               )}
-              {recallRows.map((row, index) => {
+              {recallRows.slice(0, recallLimit).map((row, index) => {
                 const otherDims = state.dimensions.filter(
                   (dim) =>
                     dim.id !== state.view.dimX && dim.id !== state.view.dimY,
@@ -1569,6 +2023,15 @@ export default function App() {
                 );
               })}
             </div>
+            {recallRows.length > recallLimit && (
+              <button
+                type="button"
+                className="btn ghost show-more-btn"
+                onClick={() => setRecallLimit((value) => value + 50)}
+              >
+                显示更多 · 已显示 {recallLimit} / {recallRows.length}
+              </button>
+            )}
 
             <div className="danger-row">
               <button
@@ -1611,7 +2074,7 @@ export default function App() {
               </button>
             </div>
             <p className="modal-note">
-              每个文本默认拥有所有维度（缺省为 0）。画布每次只把其中两个维度球极化映射到 2D 平面；更多维度只显示数值，不映射。
+              每个文本默认拥有所有维度（缺省为 0）。画布每次只把其中两个维度球极化映射到 2D 平面；更多维度只显示数值，不映射。维度数量不设上限，颜色会自动延展。
             </p>
             <div className="dim-manage-list">
               {state.dimensions.map((dim) => (
