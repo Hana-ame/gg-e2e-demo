@@ -81,41 +81,6 @@ const INDEX_RGB: [number, number, number] = [226, 201, 151];
 const PIXEL_COLORS = PIXEL_RGB.map(([r, g, b]) => `rgb(${r}, ${g}, ${b})`);
 const INDEX_CARD_COLOR = `rgb(${INDEX_RGB[0]}, ${INDEX_RGB[1]}, ${INDEX_RGB[2]})`;
 
-const IS_LITTLE_ENDIAN =
-  typeof Uint32Array !== 'undefined' &&
-  new Uint8Array(new Uint32Array([0x01020304]).buffer)[0] === 0x04;
-
-function packRgba(r: number, g: number, b: number, a: number): number {
-  const cr = Math.max(0, Math.min(255, r | 0));
-  const cg = Math.max(0, Math.min(255, g | 0));
-  const cb = Math.max(0, Math.min(255, b | 0));
-  const ca = Math.max(0, Math.min(255, a | 0));
-  if (IS_LITTLE_ENDIAN) {
-    return ((ca << 24) | (cb << 16) | (cg << 8) | cr) >>> 0;
-  }
-  return ((cr << 24) | (cg << 16) | (cb << 8) | ca) >>> 0;
-}
-
-// Precomputed 32-bit packed colors for 3 density tiers (single, medium 2-4, dense 5+)
-const PACKED_SINGLE = PIXEL_RGB.map(([r, g, b]) => packRgba(r, g, b, 214));
-const PACKED_MEDIUM = PIXEL_RGB.map(([r, g, b]) =>
-  packRgba(Math.min(255, r + 18), Math.min(255, g + 18), Math.min(255, b + 18), 240),
-);
-const PACKED_DENSE = PIXEL_RGB.map(([r, g, b]) =>
-  packRgba(Math.min(255, r + 38), Math.min(255, g + 38), Math.min(255, b + 38), 255),
-);
-const PACKED_INDEX_SINGLE = packRgba(INDEX_RGB[0], INDEX_RGB[1], INDEX_RGB[2], 242);
-const PACKED_INDEX_DENSE = packRgba(244, 224, 178, 255);
-
-const CSS_MEDIUM = PIXEL_RGB.map(
-  ([r, g, b]) =>
-    `rgba(${Math.min(255, r + 18)}, ${Math.min(255, g + 18)}, ${Math.min(255, b + 18)}, 0.94)`,
-);
-const CSS_DENSE = PIXEL_RGB.map(
-  ([r, g, b]) =>
-    `rgb(${Math.min(255, r + 36)}, ${Math.min(255, g + 36)}, ${Math.min(255, b + 36)})`,
-);
-
 /**
  * Mosaic tile size in CSS pixels as a smooth sub-linear function of zoom.
  * Inter-point spacing grows ~ zoom^1.0 while tile size grows ~ zoom^0.55, so
@@ -245,26 +210,15 @@ type FieldBuffers = {
   atInf: Uint8Array;
   colorIdx: Uint8Array;
   isIndex: Uint8Array;
+  /** Static per-color buckets (indices never change between frames, only their projection does). */
+  buckets: Int32Array[];
+  indexBucket: Int32Array;
   infinityIndices: Int32Array;
   /** Reused projection output buffers (always full 27k on every frame). */
   screenX: Float32Array;
   screenY: Float32Array;
   visFlags: Uint8Array;
   idToIndex: Map<string, number>;
-};
-
-type MosaicState = {
-  cols: number;
-  rows: number;
-  tilePx: number;
-  counts: Uint16Array;
-  sampleIdx: Int32Array;
-  activeCells: Int32Array;
-  activeCount: number;
-  offscreen: HTMLCanvasElement | null;
-  offCtx: CanvasRenderingContext2D | null;
-  imageData: ImageData | null;
-  pixels32: Uint32Array | null;
 };
 
 function buildFieldBuffers(texts: TextItem[], dimXId: string, dimYId: string): FieldBuffers {
@@ -278,6 +232,8 @@ function buildFieldBuffers(texts: TextItem[], dimXId: string, dimYId: string): F
   const colorIdx = new Uint8Array(n);
   const isIndex = new Uint8Array(n);
   const idToIndex = new Map<string, number>();
+  const bucketLists: number[][] = PIXEL_RGB.map(() => []);
+  const indexList: number[] = [];
 
   const infList: number[] = [];
 
@@ -288,6 +244,15 @@ function buildFieldBuffers(texts: TextItem[], dimXId: string, dimYId: string): F
     const b = getValue(text, dimYId);
     as[i] = a;
     bs[i] = b;
+    const color = colorIndexForId(text.id);
+    colorIdx[i] = color;
+    const indexCard = text.path.startsWith('indexes/');
+    if (indexCard) {
+      isIndex[i] = 1;
+      indexList.push(i);
+    } else {
+      bucketLists[color].push(i);
+    }
     const r2 = a * a + b * b;
     if (r2 < 1e-24) {
       sx[i] = 0;
@@ -301,11 +266,7 @@ function buildFieldBuffers(texts: TextItem[], dimXId: string, dimYId: string): F
       sy[i] = (2 * b) / denom;
       sz[i] = (1 - r2) / denom;
       atInf[i] = 0;
-      if (text.path.startsWith('indexes/')) {
-        isIndex[i] = 1;
-      }
     }
-    colorIdx[i] = colorIndexForId(text.id);
   }
 
   return {
@@ -318,6 +279,8 @@ function buildFieldBuffers(texts: TextItem[], dimXId: string, dimYId: string): F
     atInf,
     colorIdx,
     isIndex,
+    buckets: bucketLists.map((list) => Int32Array.from(list)),
+    indexBucket: Int32Array.from(indexList),
     infinityIndices: Int32Array.from(infList),
     screenX: new Float32Array(n),
     screenY: new Float32Array(n),
@@ -435,11 +398,6 @@ function truncateText(text: string, maxChars: number): string {
   return `${text.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
-function compactTileCount(cnt: number): string {
-  if (cnt >= 1000) return `${(cnt / 1000).toFixed(1)}k`;
-  return String(cnt);
-}
-
 type DragState =
   | { kind: 'pan'; startX: number; startY: number; lastX: number; lastY: number; moved: boolean }
   | {
@@ -491,21 +449,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
   const rafIdRef = useRef<number | null>(null);
   const needsDrawRef = useRef(false);
 
-  // Reusable unified mosaic state (runs identically during drag, zoom, rotate, and idle).
-  const mosaicRef = useRef<MosaicState>({
-    cols: 0,
-    rows: 0,
-    tilePx: 3,
-    counts: new Uint16Array(0),
-    sampleIdx: new Int32Array(0),
-    activeCells: new Int32Array(0),
-    activeCount: 0,
-    offscreen: null,
-    offCtx: null,
-    imageData: null,
-    pixels32: null,
-  });
-
   // Reusable flat sphere buffers.
   const buffersRef = useRef<FieldBuffers | null>(null);
 
@@ -513,51 +456,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
     const p = propsRef.current;
     buffersRef.current = buildFieldBuffers(p.texts, p.dimX.id, p.dimY.id);
     hoverIndexRef.current = -1;
-  };
-
-  const ensureMosaicGrid = (width: number, height: number, tilePx: number): MosaicState => {
-    const cols = Math.max(1, Math.ceil(width / tilePx));
-    const rows = Math.max(1, Math.ceil(height / tilePx));
-    const totalCells = cols * rows;
-    const m = mosaicRef.current;
-
-    if (m.cols !== cols || m.rows !== rows) {
-      m.cols = cols;
-      m.rows = rows;
-      m.tilePx = tilePx;
-      m.counts = new Uint16Array(totalCells);
-      m.sampleIdx = new Int32Array(totalCells);
-      m.activeCells = new Int32Array(totalCells);
-      m.activeCount = 0;
-
-      if (!m.offscreen) {
-        m.offscreen = document.createElement('canvas');
-      }
-      m.offscreen.width = cols;
-      m.offscreen.height = rows;
-      m.offCtx = m.offscreen.getContext('2d');
-      if (m.offCtx) {
-        m.imageData = m.offCtx.createImageData(cols, rows);
-        m.pixels32 = new Uint32Array(m.imageData.data.buffer);
-      }
-    } else {
-      m.tilePx = tilePx;
-      // Sparse O(activeCount) clear — zero full-array fill!
-      const { counts, activeCells, activeCount, pixels32 } = m;
-      if (pixels32) {
-        for (let k = 0; k < activeCount; k += 1) {
-          const cell = activeCells[k];
-          counts[cell] = 0;
-          pixels32[cell] = 0;
-        }
-      } else {
-        for (let k = 0; k < activeCount; k += 1) {
-          counts[activeCells[k]] = 0;
-        }
-      }
-      m.activeCount = 0;
-    }
-    return m;
   };
 
   const drawFrame = () => {
@@ -703,90 +601,47 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
     }
     ctx.restore();
 
-    // 2. Unified Full-27k Zoom-Responsive Mosaic Field (identical during drag, zoom & idle!)
+    // 2. Unified Full-27k Zoom-Responsive Mosaic Squares (identical during drag, zoom & idle)
+    // Each card is drawn at its own continuous projected position as a square tile; never
+    // re-binned into a screen grid, so dragging moves every tile rigidly with zero relative jitter.
     const tilePx = computeMosaicTilePx(camera.zoom);
     projectAllInPlace(buf, camera, metrics);
+    const { screenX, screenY, visFlags } = buf;
+    const half = tilePx / 2;
 
-    const mosaic = ensureMosaicGrid(metrics.width, metrics.height, tilePx);
-    const { cols, counts, sampleIdx, activeCells } = mosaic;
-    const { screenX, screenY, visFlags, colorIdx, isIndex, count } = buf;
-    let activeCount = 0;
-
-    for (let i = 0; i < count; i += 1) {
-      if (visFlags[i] === 0) continue;
-      const gx = (screenX[i] / tilePx) | 0;
-      const gy = (screenY[i] / tilePx) | 0;
-      const cell = gy * cols + gx;
-      const prev = counts[cell];
-      if (prev === 0) {
-        counts[cell] = 1;
-        sampleIdx[cell] = i;
-        activeCells[activeCount] = cell;
-        activeCount += 1;
-      } else {
-        if (prev < 65535) counts[cell] = prev + 1;
-        if (isIndex[i] === 1 && isIndex[sampleIdx[cell]] === 0) {
-          sampleIdx[cell] = i;
-        }
+    ctx.save();
+    ctx.globalAlpha = 0.88;
+    for (let c = 0; c < buf.buckets.length; c += 1) {
+      const bucket = buf.buckets[c];
+      if (bucket.length === 0) continue;
+      let hasVisible = false;
+      ctx.beginPath();
+      for (let k = 0; k < bucket.length; k += 1) {
+        const i = bucket[k];
+        if (visFlags[i] === 0) continue;
+        ctx.rect(screenX[i] - half, screenY[i] - half, tilePx, tilePx);
+        hasVisible = true;
+      }
+      if (hasVisible) {
+        ctx.fillStyle = PIXEL_COLORS[c];
+        ctx.fill();
       }
     }
-    mosaic.activeCount = activeCount;
-
-    if (tilePx <= 6 && mosaic.offscreen && mosaic.offCtx && mosaic.imageData && mosaic.pixels32) {
-      // Ultra-fast Uint32Array mosaic blit (~0.25ms for all 27k cards!)
-      const pixels32 = mosaic.pixels32;
-      for (let k = 0; k < activeCount; k += 1) {
-        const cell = activeCells[k];
-        const cnt = counts[cell];
-        const idx = sampleIdx[cell];
-        if (isIndex[idx] === 1) {
-          pixels32[cell] = cnt > 1 ? PACKED_INDEX_DENSE : PACKED_INDEX_SINGLE;
-        } else if (cnt === 1) {
-          pixels32[cell] = PACKED_SINGLE[colorIdx[idx]];
-        } else if (cnt <= 4) {
-          pixels32[cell] = PACKED_MEDIUM[colorIdx[idx]];
-        } else {
-          pixels32[cell] = PACKED_DENSE[colorIdx[idx]];
-        }
+    if (buf.indexBucket.length > 0) {
+      let hasVisible = false;
+      ctx.beginPath();
+      for (let k = 0; k < buf.indexBucket.length; k += 1) {
+        const i = buf.indexBucket[k];
+        if (visFlags[i] === 0) continue;
+        ctx.rect(screenX[i] - half, screenY[i] - half, tilePx, tilePx);
+        hasVisible = true;
       }
-      mosaic.offCtx.putImageData(mosaic.imageData, 0, 0);
-      ctx.save();
-      ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(mosaic.offscreen, 0, 0, mosaic.cols * tilePx, mosaic.rows * tilePx);
-      ctx.restore();
-    } else {
-      // Zoomed-in crisp mosaic tiles with 1px grout seam at exact same grid coordinates
-      const drawSize = Math.max(1, tilePx - 1);
-      const showCounts = tilePx >= 15;
-      if (showCounts) {
-        ctx.font = `600 ${Math.min(11, Math.max(8, Math.floor(tilePx * 0.42)))}px ui-sans-serif, -apple-system, sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-      }
-      for (let k = 0; k < activeCount; k += 1) {
-        const cell = activeCells[k];
-        const cnt = counts[cell];
-        const idx = sampleIdx[cell];
-        const gx = cell % cols;
-        const gy = (cell - gx) / cols;
-        const rx = gx * tilePx + 0.5;
-        const ry = gy * tilePx + 0.5;
-        if (isIndex[idx] === 1) {
-          ctx.fillStyle = cnt > 1 ? '#f4e0b2' : INDEX_CARD_COLOR;
-        } else if (cnt === 1) {
-          ctx.fillStyle = PIXEL_COLORS[colorIdx[idx]];
-        } else if (cnt <= 4) {
-          ctx.fillStyle = CSS_MEDIUM[colorIdx[idx]];
-        } else {
-          ctx.fillStyle = CSS_DENSE[colorIdx[idx]];
-        }
-        ctx.fillRect(rx, ry, drawSize, drawSize);
-        if (showCounts && cnt > 1) {
-          ctx.fillStyle = '#0b0e0e';
-          ctx.fillText(compactTileCount(cnt), rx + drawSize * 0.5, ry + drawSize * 0.5 + 0.5);
-        }
+      if (hasVisible) {
+        ctx.fillStyle = INDEX_CARD_COLOR;
+        ctx.fill();
       }
     }
+    ctx.restore();
 
     // 3. Draw Selected / Highlighted / Hovered Card Ring & Label
     const specialIndices: { idx: number; kind: 'selected' | 'highlight' | 'hover' }[] = [];
@@ -870,7 +725,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
       const ringRadius = Math.max(isSelected ? 7.5 : 6, tilePx * 0.52);
       ctx.beginPath();
       ctx.arc(proj.x, proj.y, ringRadius, 0, Math.PI * 2);
-      ctx.fillStyle = isIndex[idx] === 1 ? INDEX_CARD_COLOR : PIXEL_COLORS[colorIdx[idx]];
+      ctx.fillStyle = buf.isIndex[idx] === 1 ? INDEX_CARD_COLOR : PIXEL_COLORS[buf.colorIdx[idx]];
       ctx.fill();
       ctx.lineWidth = isSelected ? 2.4 : 1.8;
       ctx.strokeStyle = isSelected ? '#eef6f2' : 'rgba(226, 235, 231, 0.82)';
@@ -1177,7 +1032,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
             cameraRef.current,
             p.metrics,
           );
-          const hitR = Math.max(CLICK_RADIUS_PX, mosaicRef.current.tilePx * 0.75);
+          const hitR = Math.max(CLICK_RADIUS_PX, computeMosaicTilePx(cameraRef.current.zoom) * 0.75);
           if (proj.visible && Math.hypot(proj.x - pos.x, proj.y - pos.y) <= hitR) {
             event.preventDefault();
             p.onStopRotation();
@@ -1273,7 +1128,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
         return;
       }
 
-      // O(1) idle hover using live mosaic grid (checks at most 9 cells, never scans 27k!)
+      // Idle hover: direct nearest-point scan over the continuous projected coordinates.
       const now = performance.now();
       if (now - lastHoverTimeRef.current < HOVER_THROTTLE_MS) return;
       lastHoverTimeRef.current = now;
@@ -1285,30 +1140,16 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
 
       let nextHoverIdx = -1;
       if (!hoveredAnchor) {
-        const m = mosaicRef.current;
-        if (m.cols > 0 && m.rows > 0) {
-          const gx0 = (pos.x / m.tilePx) | 0;
-          const gy0 = (pos.y / m.tilePx) | 0;
-          const maxR = Math.max(12, m.tilePx * 0.85);
-          let bestD2 = maxR * maxR;
-          for (let dy = -1; dy <= 1; dy += 1) {
-            const gy = gy0 + dy;
-            if (gy < 0 || gy >= m.rows) continue;
-            const rowOff = gy * m.cols;
-            for (let dx = -1; dx <= 1; dx += 1) {
-              const gx = gx0 + dx;
-              if (gx < 0 || gx >= m.cols) continue;
-              const cell = rowOff + gx;
-              if (m.counts[cell] === 0) continue;
-              const idx = m.sampleIdx[cell];
-              const ddx = buf.screenX[idx] - pos.x;
-              const ddy = buf.screenY[idx] - pos.y;
-              const d2 = ddx * ddx + ddy * ddy;
-              if (d2 <= bestD2) {
-                bestD2 = d2;
-                nextHoverIdx = idx;
-              }
-            }
+        const maxR = Math.max(12, computeMosaicTilePx(cameraRef.current.zoom) * 0.85);
+        let bestD2 = maxR * maxR;
+        for (let i = 0; i < buf.count; i += 1) {
+          if (buf.visFlags[i] === 0) continue;
+          const ddx = buf.screenX[i] - pos.x;
+          const ddy = buf.screenY[i] - pos.y;
+          const d2 = ddx * ddx + ddy * ddy;
+          if (d2 <= bestD2) {
+            bestD2 = d2;
+            nextHoverIdx = i;
           }
         }
       }
@@ -1375,7 +1216,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
           }
         }
 
-        const hitRadius = Math.max(CLICK_RADIUS_PX, mosaicRef.current.tilePx * 0.85);
+        const hitRadius = Math.max(CLICK_RADIUS_PX, computeMosaicTilePx(cameraRef.current.zoom) * 0.85);
         const r2Max = hitRadius * hitRadius;
         const hits: { id: string; d2: number }[] = [];
         for (let i = 0; i < buf.count; i += 1) {
