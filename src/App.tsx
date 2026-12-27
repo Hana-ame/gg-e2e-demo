@@ -194,9 +194,9 @@ function clusterLabelCopy(count: number, atInfinity: boolean, selectedTitle?: st
   const title = selectedTitle
     ? `已选：${selectedTitle}`
     : atInfinity
-      ? `∞ (0,0) · ${count} 个文本`
-      : `重合点 · ${count} 个文本`;
-  const meta = `点击查看列表`;
+      ? `∞ 折叠 · ${count} 张`
+      : `折叠 · ${count} 张`;
+  const meta = `屏幕拥挤合并，点击展开`;
   return { title, meta };
 }
 
@@ -296,6 +296,9 @@ function clusterProjectedFast(
     if (best >= 0) {
       assignment[i] = best;
       counts[best] += 1;
+      // Keep the marker at the running centroid of its members.
+      centerX[best] += (x - centerX[best]) / counts[best];
+      centerY[best] += (y - centerY[best]) / counts[best];
       if ((flags[i] & 2) !== 0) infinityCounts[best] += 1;
     } else {
       const k = count;
@@ -868,7 +871,7 @@ function ClusterMarkerView({
         onSelect();
       }}
       role="button"
-      title={copy.title}
+      title={`${copy.title} · 屏幕拥挤折叠，不代表主题相关，点击展开列表`}
       aria-label={`${copy.title}，${copy.meta}`}
     >
       <span className="cluster-badge">
@@ -1309,9 +1312,17 @@ export default function App() {
 
     const idsByCluster: string[][] = new Array(built.count);
     for (let k = 0; k < built.count; k += 1) idsByCluster[k] = [];
+    const sumSx = new Float64Array(built.count);
+    const sumSy = new Float64Array(built.count);
+    const sumSz = new Float64Array(built.count);
     for (let i = 0; i < n; i += 1) {
       const k = built.assignment[i];
-      if (k >= 0) idsByCluster[k].push(state.texts[i].id);
+      if (k >= 0) {
+        idsByCluster[k].push(state.texts[i].id);
+        sumSx[k] += axisValues.sx[i];
+        sumSy[k] += axisValues.sy[i];
+        sumSz[k] += axisValues.sz[i];
+      }
     }
 
     const byId = new Map<string, { text: TextItem; point: MarkerPointView }>();
@@ -1351,14 +1362,16 @@ export default function App() {
     const snap: FrozenCluster[] = new Array(built.count);
     for (let k = 0; k < built.count; k += 1) {
       const idx = built.firstIndex[k];
+      const len = Math.hypot(sumSx[k], sumSy[k], sumSz[k]);
+      const hasMean = len > 1e-9;
       snap[k] = {
         key: clusters[k].key,
         ids: clusters[k].ids,
         atInfinity: clusters[k].atInfinity,
         singleIndex: clusters[k].ids.length === 1 ? idx : -1,
-        cx: axisValues.sx[idx],
-        cy: axisValues.sy[idx],
-        cz: axisValues.sz[idx],
+        cx: hasMean ? sumSx[k] / len : axisValues.sx[idx],
+        cy: hasMean ? sumSy[k] / len : axisValues.sy[idx],
+        cz: hasMean ? sumSz[k] / len : axisValues.sz[idx],
       };
     }
     frozenClustersRef.current = snap;
@@ -1456,6 +1469,7 @@ export default function App() {
         openClusterFirst !== undefined && cluster.ids.includes(openClusterFirst);
       const selectedTitle =
         containsSelected && selectedText ? selectedText.title || '未命名卡片' : null;
+      if (!containsSelected && !containsHovered && !isOpenCluster) continue;
       items.push({
         key: cluster.key,
         kind: 'cluster',
@@ -2013,7 +2027,7 @@ export default function App() {
           </div>
           <div>
             <h1>文本召回画布</h1>
-            <p>动态黎曼球 · 实时球极投影</p>
+            <p>知识卡片地图 · 球极投影</p>
           </div>
         </div>
         <div className="topbar-right">
@@ -2078,8 +2092,20 @@ export default function App() {
         </div>
       </header>
 
+      <div className="canvas-legend" aria-label="画布图例">
+        <div className="canvas-legend-title">怎么看这张图</div>
+        <div className="canvas-legend-row">
+          <span className="legend-badge">N</span>
+          <span>数字圆点 = 屏幕太挤被折叠的卡片数，<b>不代表主题相关</b>；点击展开</span>
+        </div>
+        <div className="canvas-legend-row">
+          <span className="legend-dot" />
+          <span>放大或换 X / Y 维度会散开；单张卡片才显示标题</span>
+        </div>
+      </div>
+
       <div className="canvas-hint">
-        拖空白旋转 · 滚轮缩放 · 拖标记反算 · 正轴青绿渐变 / 负轴暖红渐变
+        拖空白处旋转 · 滚轮缩放 · 点数字圆点展开折叠
       </div>
 
       <div className="rotate-controls" role="group" aria-label="缓慢旋转">
@@ -2122,7 +2148,7 @@ export default function App() {
                 : selectedAgent
                   ? 'ACCESS ANCHOR'
                   : showingCluster
-                    ? 'OVERLAP CLUSTER'
+                    ? 'VISUAL FOLD'
                     : 'OVERVIEW'}
             </div>
             <h2>
@@ -2131,8 +2157,8 @@ export default function App() {
                 : selectedAgent
                   ? '访问锚点'
                   : showingCluster
-                    ? '重合卡片'
-                    : '投影概览'}
+                    ? '折叠卡片'
+                    : '怎么看这张图'}
             </h2>
           </div>
           {(selection || selectedClusterIds) && (
@@ -2154,10 +2180,10 @@ export default function App() {
         {showingCluster && (
           <div className="inspector-body">
             <p className="lead">
-              这组文本在当前投影下落到同一个屏幕点（(0,0) 汇聚在北极 ∞ 点时会大量重合）。地图只画一个带数量的聚合圆点，点开这里可取用簇内文本。
+              这些卡片只是在这个视角下屏幕位置靠得太近，被折叠成一个数字圆点，<b>不代表同一主题</b>。放大画布或换一对 X / Y 维度就会分开；点击下面的卡片可查看或编辑。
             </p>
             <div className="cluster-summary">
-              <b>{selectedClusterTexts.length}</b> 个重合文本 · {axisDimX.name} × {axisDimY.name}
+              <b>{selectedClusterTexts.length}</b> 张卡片 · 屏幕拥挤折叠 · {axisDimX.name} × {axisDimY.name}
             </div>
             <input
               className="cluster-search-input"
@@ -2167,11 +2193,11 @@ export default function App() {
                 setClusterQuery(event.target.value);
                 setClusterListLimit(MAX_CLUSTER_LIST_ROWS);
               }}
-              placeholder={`搜索 ${selectedClusterTexts.length} 张卡片的标题、path 或短说明`}
-              aria-label="搜索重合卡片"
+              placeholder={`搜索折叠里的 ${selectedClusterTexts.length} 张卡片：标题 / path / 短说明`}
+              aria-label="搜索折叠卡片"
             />
             <div className="section-title">
-              <span>簇内卡片</span>
+              <span>折叠内的卡片</span>
               <span className="section-meta">
                 {filteredClusterTexts.length} / {selectedClusterTexts.length}
               </span>
@@ -2179,7 +2205,7 @@ export default function App() {
             <div className="recall-list cluster-list">
               {filteredClusterTexts.length === 0 && (
                 <div className="empty-note">
-                  {clusterQuery.trim() ? '没有匹配的卡片。' : '簇内没有可显示的卡片。'}
+                  {clusterQuery.trim() ? '没有匹配的卡片。' : '折叠里没有可显示的卡片。'}
                 </div>
               )}
               {filteredClusterTexts.slice(0, clusterListLimit).map((text, index) => (
@@ -2236,26 +2262,44 @@ export default function App() {
         {!selectedText && !selectedAgent && !showingCluster && (
           <div className="inspector-body">
             <p className="lead">
-              选中的两个维度先球极化到单位球面，再按当前四元数视角实时球极投影到无边框 2D 平面；agent 仅以小锚点标记访问位置。
+              每张知识卡片按 X / Y 两个维度放到球面上，再投影到屏幕：<b>两个维度值越接近，卡片在图上越近</b>。
             </p>
 
-            <div className="formula-card">
-              <div className="formula-row">
-                <span className="formula-key">S²</span>
-                <code>(2a, 2b, 1−r²) / (1+r²)</code>
+            <div className="legend-card">
+              <div className="legend-row">
+                <span className="legend-dot" />
+                <span>圆点 = 一张知识卡片；放大后显示标题和两个维度值</span>
               </div>
-              <div className="formula-row">
-                <span className="formula-key">视角</span>
-                <code>P&apos; = R(q)·P</code>
+              <div className="legend-row">
+                <span className="legend-badge">N</span>
+                <span>带数字的圆点 = 屏幕太挤，折叠了 N 张卡片；只是视觉合并，不是语义分类</span>
               </div>
-              <div className="formula-row">
-                <span className="formula-key">投影</span>
-                <code>x = cx + k·X&apos;/(1−Z&apos;), y = cy − k·Y&apos;/(1−Z&apos;)</code>
-              </div>
-              <div className="formula-foot">
-                (0, 0) → 北极 ∞ 点；±大数 → 南极原点；拖动旋转球面实时重算网格与点位
+              <div className="legend-row">
+                <span className="legend-anchor" />
+                <span>小锚点 = 访问锚点（agent 的召回位置）</span>
               </div>
             </div>
+
+            <details className="formula-details">
+              <summary>投影公式（不了解数学可跳过）</summary>
+              <div className="formula-card">
+                <div className="formula-row">
+                  <span className="formula-key">S²</span>
+                  <code>(2a, 2b, 1−r²) / (1+r²)</code>
+                </div>
+                <div className="formula-row">
+                  <span className="formula-key">视角</span>
+                  <code>P&apos; = R(q)·P</code>
+                </div>
+                <div className="formula-row">
+                  <span className="formula-key">投影</span>
+                  <code>x = cx + k·X&apos;/(1−Z&apos;), y = cy − k·Y&apos;/(1−Z&apos;)</code>
+                </div>
+                <div className="formula-foot">
+                  (0, 0) → 北极 ∞ 点；±大数 → 南极原点；拖动旋转球面实时重算网格与点位
+                </div>
+              </div>
+            </details>
 
             <div className="stat-grid">
               <div className="stat-cell">
@@ -2371,16 +2415,16 @@ export default function App() {
 
             <div className="hint-block">
               <div className="hint-line">
-                <b>拖空白区域</b>：用四元数旋转球面并实时重算球极投影，可无限向任意方向拖动。
+                <b>拖空白处</b>：旋转球面，看看其他方向的卡片分布。
               </div>
               <div className="hint-line">
-                <b>拖文本 / 锚点</b>：按当前视角的逆球极投影直接反算映射坐标。
+                <b>滚轮</b>：放大局部；被折叠的卡片会散开，单张卡片显示标题。
               </div>
               <div className="hint-line">
-                <b>更多维度</b>：不进入坐标映射，只在右侧面板与召回列表里以数值显示。
+                <b>点数字圆点</b>：展开这批因屏幕拥挤而被折叠的卡片列表。
               </div>
               <div className="hint-line">
-                <b>重合点</b>：落到同一屏幕点（尤其是 (0,0) → ∞）的文本会聚合成带数量的圆点；点击它可在右侧搜索并展开簇内文本。
+                <b>访问锚点</b>：agent 的召回位置，用小球形锚点标记。
               </div>
             </div>
 
