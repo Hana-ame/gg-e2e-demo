@@ -69,15 +69,19 @@ body.is-dragging * {
     #050e0d;
 }
 
-.canvas-atmosphere {
+.canvas-grid {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  background-image: radial-gradient(rgba(166, 228, 214, 0.17) 1px, transparent 1px);
-  background-size: 26px 26px;
-  opacity: 0.5;
-  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.85), rgba(0, 0, 0, 0.25));
-  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.85), rgba(0, 0, 0, 0.25));
+  background-image:
+    linear-gradient(to right, rgba(154, 226, 210, 0.085) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(154, 226, 210, 0.085) 1px, transparent 1px),
+    linear-gradient(to right, rgba(154, 226, 210, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(154, 226, 210, 0.04) 1px, transparent 1px);
+  background-repeat: repeat;
+  opacity: 0.78;
+  -webkit-mask-image: radial-gradient(ellipse 82% 78% at 42% 52%, black 48%, rgba(0, 0, 0, 0.32) 100%);
+  mask-image: radial-gradient(ellipse 82% 78% at 42% 52%, black 48%, rgba(0, 0, 0, 0.32) 100%);
 }
 
 .world {
@@ -105,7 +109,7 @@ body.is-dragging * {
   position: absolute;
   display: block;
   overflow: visible;
-  filter: drop-shadow(0 22px 50px rgba(0, 0, 0, 0.38));
+  filter: drop-shadow(0 18px 40px rgba(0, 0, 0, 0.32));
 }
 
 /* ---------- text markers on the map ---------- */
@@ -250,7 +254,7 @@ body.is-dragging * {
   font-variant-numeric: tabular-nums;
 }
 
-/* ---------- agent access anchor pin ---------- */
+/* ---------- agent access anchor (small orb) ---------- */
 
 .anchor-wrap {
   position: absolute;
@@ -259,96 +263,111 @@ body.is-dragging * {
   cursor: grab;
   user-select: none;
   touch-action: none;
-  filter: drop-shadow(0 10px 18px rgba(0, 0, 0, 0.46));
+  filter: drop-shadow(0 3px 7px rgba(0, 0, 0, 0.45));
 }
 
-.anchor-svg {
-  display: block;
-  overflow: visible;
-  cursor: grab;
-  transform-origin: 27px 73px;
-  transition: transform 0.16s ease;
-}
-
-.anchor-wrap:hover .anchor-svg {
-  transform: scale(1.06);
-}
-
-.anchor-wrap.is-selected {
-  filter:
-    drop-shadow(0 0 22px rgba(103, 232, 249, 0.42))
-    drop-shadow(0 10px 18px rgba(0, 0, 0, 0.46));
-}
-
-.anchor-wrap.is-selected .anchor-svg {
-  transform: scale(1.08);
-}
-
-.anchor-ripple {
+.anchor-hit {
   position: absolute;
-  left: -18px;
-  top: -18px;
-  width: 36px;
-  height: 36px;
+  left: -16px;
+  top: -16px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
-  border: 1px solid rgba(119, 235, 222, 0.28);
-  box-shadow: 0 0 14px rgba(98, 230, 207, 0.12);
+  cursor: grab;
+}
+
+.anchor-orb {
+  position: absolute;
+  left: -8px;
+  top: -8px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid rgba(190, 255, 244, 0.8);
+  background: radial-gradient(
+    circle at 32% 27%,
+    #effffb 0%,
+    #7ce9d8 19%,
+    #2f9fa0 47%,
+    #0d3f49 76%,
+    #04151c 100%
+  );
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.55),
+    0 0 11px rgba(98, 230, 207, 0.34),
+    inset -2px -3px 5px rgba(0, 0, 0, 0.28);
   pointer-events: none;
   transition:
-    transform 0.2s ease,
-    border-color 0.2s ease,
-    box-shadow 0.2s ease;
+    transform 0.15s ease,
+    box-shadow 0.15s ease;
 }
 
-.anchor-wrap.is-selected .anchor-ripple {
-  transform: scale(1.18);
-  border-color: rgba(125, 240, 232, 0.62);
-  box-shadow: 0 0 20px rgba(98, 230, 207, 0.26);
+.anchor-wrap::after {
+  content: '';
+  position: absolute;
+  left: -13px;
+  top: -13px;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  pointer-events: none;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.anchor-wrap:hover .anchor-orb {
+  transform: scale(1.12);
+}
+
+.anchor-wrap.is-selected .anchor-orb {
+  transform: scale(1.16);
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.55),
+    0 0 16px rgba(125, 240, 232, 0.62),
+    inset -2px -3px 5px rgba(0, 0, 0, 0.26);
+}
+
+.anchor-wrap.is-selected::after {
+  border-color: rgba(125, 240, 232, 0.56);
+  box-shadow: 0 0 12px rgba(98, 230, 207, 0.25);
 }
 
 .anchor-label {
   position: absolute;
   left: 0;
-  top: 15px;
+  top: 14px;
   transform: translateX(-50%);
   display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border-radius: 999px;
-  background: rgba(6, 19, 19, 0.93);
-  border: 1px solid rgba(146, 216, 204, 0.24);
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.38);
+  align-items: baseline;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(5, 18, 17, 0.82);
+  border: 1px solid rgba(146, 216, 204, 0.17);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
   white-space: nowrap;
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(8px);
   cursor: grab;
   transition: border-color 0.15s ease;
 }
 
 .anchor-wrap.is-selected .anchor-label {
-  border-color: rgba(103, 232, 249, 0.56);
-}
-
-.anchor-label-orb {
-  width: 8px;
-  height: 8px;
-  flex: none;
-  border-radius: 50%;
-  background: radial-gradient(circle at 35% 30%, #d2fff3, #40b7ad 45%, #0b2e33 90%);
-  box-shadow: 0 0 8px rgba(98, 230, 207, 0.5);
+  border-color: rgba(103, 232, 249, 0.5);
 }
 
 .anchor-name {
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 650;
   color: #e6f7f1;
 }
 
 .anchor-pair {
-  padding-left: 6px;
+  padding-left: 5px;
   border-left: 1px solid rgba(143, 200, 190, 0.18);
-  font-size: 10px;
-  color: #86a9a0;
+  font-size: 9px;
+  color: #7f9f96;
 }
 
 /* ---------- top bar ---------- */

@@ -126,189 +126,268 @@ function EditableNumber({
   );
 }
 
-function MapChart({ dimX, dimY }: { dimX: Dimension; dimY: Dimension }) {
-  const size = MAP_RADIUS + 28;
-  const rings = [
-    { r: MAP_RADIUS * 0.25, label: 'm = 3' },
-    { r: MAP_RADIUS * 0.5, label: 'm = 1' },
-    { r: MAP_RADIUS * 0.75, label: 'm ≈ 0.33' },
-  ];
-  const spokes = Array.from({ length: 12 }, (_, index) => (index * 30 * Math.PI) / 180);
-  const ticks = Array.from({ length: 36 }, (_, index) => (index * 10 * Math.PI) / 180);
+function contourPath(
+  cx: number,
+  cy: number,
+  rx: number,
+  ry: number,
+  phase: number,
+): string {
+  const count = 14;
+  const points = Array.from({ length: count }, (_, index) => {
+    const angle = (index / count) * Math.PI * 2;
+    const wobble =
+      1 + 0.12 * Math.sin(angle * 3 + phase) + 0.06 * Math.cos(angle * 2 - phase * 0.7);
+    return [
+      cx + Math.cos(angle) * rx * wobble,
+      cy + Math.sin(angle) * ry * wobble,
+    ] as const;
+  });
+  const mid = (a: readonly [number, number], b: readonly [number, number]) =>
+    [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] as const;
+  const start = mid(points[count - 1], points[0]);
+  let d = `M ${start[0].toFixed(1)} ${start[1].toFixed(1)}`;
+  for (let index = 0; index < count; index += 1) {
+    const point = points[index];
+    const next = mid(point, points[(index + 1) % count]);
+    d += ` Q ${point[0].toFixed(1)} ${point[1].toFixed(1)} ${next[0].toFixed(1)} ${next[1].toFixed(1)}`;
+  }
+  return `${d} Z`;
+}
 
+const MAP_CONTOURS = [
+  { cx: -330, cy: 240, rx: 185, ry: 112, phase: 0.5, layers: 4 },
+  { cx: 330, cy: 260, rx: 205, ry: 120, phase: 2.2, layers: 4 },
+  { cx: 315, cy: -230, rx: 165, ry: 125, phase: 4.1, layers: 3 },
+  { cx: -350, cy: -245, rx: 130, ry: 85, phase: 5.2, layers: 3 },
+  { cx: 30, cy: 30, rx: 235, ry: 165, phase: 1.4, layers: 3 },
+];
+
+function MapChart({ dimX, dimY }: { dimX: Dimension; dimY: Dimension }) {
   return (
     <svg
       className="map-svg"
-      viewBox={`${-size} ${-size} ${size * 2} ${size * 2}`}
-      width={size * 2}
-      height={size * 2}
-      style={{ left: -size, top: -size }}
-      aria-label="2D 维度映射地图"
+      viewBox="-650 -500 1300 1000"
+      width={1300}
+      height={1000}
+      style={{ left: -650, top: -500 }}
+      aria-label="2D 投影地图"
     >
       <defs>
-        <radialGradient id="map-disk" cx="50%" cy="46%" r="54%">
-          <stop offset="0%" stopColor="#19514b" stopOpacity="0.7" />
-          <stop offset="55%" stopColor="#0c2b2c" stopOpacity="0.54" />
-          <stop offset="100%" stopColor="#051517" stopOpacity="0.78" />
+        <linearGradient id="map-sheet" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#103b36" stopOpacity="0.9" />
+          <stop offset="48%" stopColor="#0a2a2b" stopOpacity="0.84" />
+          <stop offset="100%" stopColor="#071c25" stopOpacity="0.9" />
+        </linearGradient>
+        <radialGradient id="map-sheet-glow" cx="50%" cy="47%" r="66%">
+          <stop offset="0%" stopColor="#2b6e60" stopOpacity="0.36" />
+          <stop offset="52%" stopColor="#103a39" stopOpacity="0.16" />
+          <stop offset="100%" stopColor="#041417" stopOpacity="0" />
         </radialGradient>
-      </defs>
-
-      <circle
-        cx={0}
-        cy={0}
-        r={MAP_RADIUS}
-        fill="url(#map-disk)"
-        stroke="rgba(128, 226, 211, 0.36)"
-        strokeWidth="1.5"
-      />
-      <circle
-        cx={0}
-        cy={0}
-        r={MAP_RADIUS - 12}
-        fill="none"
-        stroke="rgba(128, 226, 211, 0.08)"
-        strokeWidth="1"
-      />
-
-      {ticks.map((angle, index) => {
-        const major = index % 3 === 0;
-        const inner = MAP_RADIUS + (major ? 1 : 3);
-        const outer = MAP_RADIUS + (major ? 8 : 5);
-        return (
-          <line
-            key={index}
-            x1={Math.cos(angle) * inner}
-            y1={-Math.sin(angle) * inner}
-            x2={Math.cos(angle) * outer}
-            y2={-Math.sin(angle) * outer}
-            stroke={major ? 'rgba(144, 224, 210, 0.34)' : 'rgba(144, 224, 210, 0.18)'}
+        <pattern id="map-grid-fine" width="25" height="25" patternUnits="userSpaceOnUse">
+          <path
+            d="M 25 0 L 0 0 0 25"
+            fill="none"
+            stroke="rgba(148, 224, 208, 0.07)"
             strokeWidth="1"
           />
-        );
-      })}
+        </pattern>
+        <pattern id="map-grid-major" width="100" height="100" patternUnits="userSpaceOnUse">
+          <path
+            d="M 100 0 L 0 0 0 100"
+            fill="none"
+            stroke="rgba(157, 231, 215, 0.14)"
+            strokeWidth="1"
+          />
+        </pattern>
+        <clipPath id="map-sheet-clip">
+          <rect x={-580} y={-430} width={1160} height={860} rx={26} />
+        </clipPath>
+      </defs>
 
-      {spokes.map((angle, index) => (
+      <rect
+        x={-580}
+        y={-430}
+        width={1160}
+        height={860}
+        rx={26}
+        fill="url(#map-sheet)"
+        stroke="rgba(139, 226, 210, 0.3)"
+        strokeWidth="1.2"
+      />
+      <rect
+        x={-580}
+        y={-430}
+        width={1160}
+        height={860}
+        rx={26}
+        fill="url(#map-sheet-glow)"
+      />
+
+      <g clipPath="url(#map-sheet-clip)">
+        <rect x={-580} y={-430} width={1160} height={860} fill="url(#map-grid-fine)" />
+        <rect x={-580} y={-430} width={1160} height={860} fill="url(#map-grid-major)" />
+
+        {MAP_CONTOURS.map((contour, contourIndex) =>
+          Array.from({ length: contour.layers }, (_, layerIndex) => {
+            const scale = 1 - layerIndex * 0.2;
+            const d = contourPath(
+              contour.cx,
+              contour.cy,
+              contour.rx * scale,
+              contour.ry * scale,
+              contour.phase + layerIndex * 0.3,
+            );
+            const opacity = 0.17 - layerIndex * 0.03;
+            return (
+              <path
+                key={`${contourIndex}-${layerIndex}`}
+                d={d}
+                fill={
+                  contourIndex === 0 && layerIndex === 0
+                    ? 'rgba(75, 151, 132, 0.055)'
+                    : 'none'
+                }
+                stroke={`rgba(118, 197, 178, ${opacity})`}
+                strokeWidth={layerIndex === 0 ? 1.1 : 0.8}
+              />
+            );
+          }),
+        )}
+
         <line
-          key={index}
-          x1={0}
+          x1={-580}
           y1={0}
-          x2={Math.cos(angle) * (MAP_RADIUS - 12)}
-          y2={-Math.sin(angle) * (MAP_RADIUS - 12)}
-          stroke="rgba(147, 218, 206, 0.085)"
+          x2={580}
+          y2={0}
+          stroke="rgba(188, 240, 230, 0.23)"
           strokeWidth="1"
+          strokeDasharray="4 7"
         />
-      ))}
-
-      <line
-        x1={-MAP_RADIUS}
-        y1={0}
-        x2={MAP_RADIUS}
-        y2={0}
-        stroke="rgba(190, 242, 232, 0.15)"
-        strokeWidth="1"
-      />
-      <line
-        x1={0}
-        y1={-MAP_RADIUS}
-        x2={0}
-        y2={MAP_RADIUS}
-        stroke="rgba(190, 242, 232, 0.15)"
-        strokeWidth="1"
-      />
-
-      {rings.map((ring) => {
-        const lx = ring.r * Math.SQRT1_2;
-        const ly = ring.r * Math.SQRT1_2;
-        return (
-          <g key={ring.label}>
-            <circle
-              cx={0}
-              cy={0}
-              r={ring.r}
-              fill="none"
-              stroke="rgba(143, 219, 206, 0.16)"
-              strokeWidth="1"
-              strokeDasharray="4 7"
-            />
-            <text
-              x={lx + 5}
-              y={ly - 4}
-              fontSize="9.5"
-              fill="rgba(164, 216, 206, 0.42)"
-              style={{ pointerEvents: 'none', userSelect: 'none' }}
-            >
-              {ring.label}
-            </text>
-          </g>
-        );
-      })}
-
-      <g transform={`translate(0 ${-MAP_RADIUS})`}>
-        <circle
-          cx={0}
-          cy={0}
-          r={15}
-          fill="rgba(4, 17, 20, 0.9)"
-          stroke="rgba(125, 232, 218, 0.5)"
-          strokeWidth="1.2"
-        />
-        <text
-          x={0}
-          y={6}
-          textAnchor="middle"
-          fontSize="20"
-          fill="#c8f7ef"
-          style={{ pointerEvents: 'none', userSelect: 'none' }}
-        >
-          ∞
-        </text>
-      </g>
-
-      <g className="map-origin-mark">
-        <circle
-          cx={0}
-          cy={0}
-          r={13}
-          fill="none"
-          stroke="rgba(213, 248, 241, 0.22)"
+        <line
+          x1={0}
+          y1={-430}
+          x2={0}
+          y2={430}
+          stroke="rgba(188, 240, 230, 0.23)"
           strokeWidth="1"
-          strokeDasharray="2 4"
+          strokeDasharray="4 7"
         />
-        <circle cx={0} cy={0} r={2.2} fill="rgba(224, 252, 247, 0.72)" />
+
+        <path d="M 580 0 l -9 -4.5 v 9 z" fill={dimX.color} opacity="0.8" />
+        <path d="M 0 -430 l -4.5 9 h 9 z" fill={dimY.color} opacity="0.8" />
+
+        <g transform="translate(0 -430)">
+          <line
+            x1={0}
+            y1={0}
+            x2={0}
+            y2={20}
+            stroke="rgba(203, 246, 237, 0.36)"
+            strokeWidth="1"
+          />
+          <text
+            x={0}
+            y={15}
+            textAnchor="middle"
+            fontSize="11"
+            fontWeight="650"
+            fill="rgba(208, 246, 238, 0.7)"
+            style={{ pointerEvents: 'none', userSelect: 'none' }}
+          >
+            ∞
+          </text>
+        </g>
+
+        <g className="map-origin-mark">
+          <line
+            x1={-8}
+            y1={0}
+            x2={8}
+            y2={0}
+            stroke="rgba(220, 251, 245, 0.5)"
+            strokeWidth="1"
+          />
+          <line
+            x1={0}
+            y1={-8}
+            x2={0}
+            y2={8}
+            stroke="rgba(220, 251, 245, 0.5)"
+            strokeWidth="1"
+          />
+          <circle cx={0} cy={0} r={2.2} fill="rgba(232, 255, 250, 0.82)" />
+          <text
+            x={12}
+            y={18}
+            fontSize="9.5"
+            fill="rgba(198, 232, 224, 0.52)"
+            style={{ pointerEvents: 'none', userSelect: 'none' }}
+          >
+            原点 · 大值汇聚
+          </text>
+        </g>
+
         <text
-          x={-17}
-          y={21}
+          x={562}
+          y={-12}
           textAnchor="end"
-          fontSize="10"
-          fill="rgba(203, 236, 229, 0.46)"
+          fontSize="12"
+          fontWeight="650"
+          fill={dimX.color}
           style={{ pointerEvents: 'none', userSelect: 'none' }}
         >
-          原点 · 大值汇聚
+          {dimX.name} +
+        </text>
+        <text
+          x={-562}
+          y={-12}
+          textAnchor="start"
+          fontSize="11"
+          fill="rgba(176, 216, 207, 0.46)"
+          style={{ pointerEvents: 'none', userSelect: 'none' }}
+        >
+          {dimX.name} −
+        </text>
+        <text
+          x={-562}
+          y={-408}
+          fontSize="12"
+          fontWeight="650"
+          fill={dimY.color}
+          style={{ pointerEvents: 'none', userSelect: 'none' }}
+        >
+          {dimY.name} +
+        </text>
+        <text
+          x={-562}
+          y={421}
+          fontSize="11"
+          fill="rgba(176, 216, 207, 0.46)"
+          style={{ pointerEvents: 'none', userSelect: 'none' }}
+        >
+          {dimY.name} −
+        </text>
+
+        <text
+          x={558}
+          y={412}
+          textAnchor="end"
+          fontSize="9.5"
+          fill="rgba(160, 205, 195, 0.42)"
+          style={{ pointerEvents: 'none', userSelect: 'none' }}
+        >
+          {dimX.name} × {dimY.name} · 2D 投影
         </text>
       </g>
 
-      <text
-        x={MAP_RADIUS - 12}
-        y={21}
-        textAnchor="end"
-        fontSize="12.5"
-        fontWeight="600"
-        fill={dimX.color}
-        style={{ pointerEvents: 'none', userSelect: 'none' }}
-      >
-        {dimX.name} +
-      </text>
-      <text
-        x={14}
-        y={-MAP_RADIUS + 24}
-        textAnchor="start"
-        fontSize="12.5"
-        fontWeight="600"
-        fill={dimY.color}
-        style={{ pointerEvents: 'none', userSelect: 'none' }}
-      >
-        {dimY.name} +
-      </text>
+      <path
+        d="M -562 -412 h 16 M -562 -412 v -16 M 562 412 h -16 M 562 412 v 16"
+        fill="none"
+        stroke="rgba(164, 235, 222, 0.34)"
+        strokeWidth="1.2"
+        strokeLinecap="round"
+      />
     </svg>
   );
 }
@@ -378,7 +457,6 @@ function AnchorPinView({
   selected: boolean;
   onPointerDown: (event: ReactPointerEvent<HTMLDivElement>, agent: AgentAnchor) => void;
 }) {
-  const gradientId = `anchor-grad-${agent.id}`;
   return (
     <div
       className={`anchor-wrap${selected ? ' is-selected' : ''}`}
@@ -386,58 +464,11 @@ function AnchorPinView({
       data-anchor-id={agent.id}
       style={{ left: agent.x, top: agent.y, zIndex: selected ? 46 : 30 }}
       onPointerDown={(event) => onPointerDown(event, agent)}
+      aria-label={`${agent.name} 访问锚点`}
     >
-      <span className="anchor-ripple" />
-      <svg
-        className="anchor-svg"
-        width="54"
-        height="78"
-        viewBox="0 0 54 78"
-        style={{ position: 'absolute', left: -27, top: -73 }}
-        aria-label={`${agent.name} 访问锚点`}
-      >
-        <defs>
-          <radialGradient id={gradientId} cx="34%" cy="26%" r="78%">
-            <stop offset="0%" stopColor="#bdfff3" />
-            <stop offset="24%" stopColor="#4ec3b8" />
-            <stop offset="58%" stopColor="#15515a" />
-            <stop offset="100%" stopColor="#061b21" />
-          </radialGradient>
-        </defs>
-        <path
-          d="M27 73 C22 59 5 46 5 27 A22 22 0 1 1 49 27 C49 46 32 59 27 73 Z"
-          fill={`url(#${gradientId})`}
-          stroke="rgba(166, 255, 241, 0.58)"
-          strokeWidth="1.4"
-        />
-        <ellipse
-          cx="18"
-          cy="19"
-          rx="8"
-          ry="5"
-          transform="rotate(-28 18 19)"
-          fill="rgba(255, 255, 255, 0.34)"
-        />
-        <circle
-          cx="27"
-          cy="27"
-          r="8.5"
-          fill="rgba(5, 20, 25, 0.5)"
-          stroke="rgba(185, 255, 244, 0.62)"
-          strokeWidth="1"
-        />
-        <circle cx="27" cy="27" r="2.8" fill="#dcfff8" />
-        <circle
-          cx="27"
-          cy="73"
-          r="3.2"
-          fill="#8cf5e4"
-          stroke="rgba(4, 18, 20, 0.8)"
-          strokeWidth="1"
-        />
-      </svg>
+      <span className="anchor-hit" />
+      <span className="anchor-orb" aria-hidden="true" />
       <div className="anchor-label">
-        <span className="anchor-label-orb" />
         <span className="anchor-name">{agent.name}</span>
         <span className="anchor-pair">
           {dimX.name} × {dimY.name}
@@ -774,6 +805,8 @@ export default function App() {
   };
 
   const recallRows = selectedAgent ? computeAnchorRecall(state, selectedAgent) : [];
+  const minorGrid = Math.max(18, 60 * viewport.zoom);
+  const majorGrid = Math.max(72, 240 * viewport.zoom);
 
   return (
     <div className="app">
@@ -783,7 +816,13 @@ export default function App() {
         onPointerDown={handlePanPointerDown}
         onWheel={handleWheel}
       >
-        <div className="canvas-atmosphere" />
+        <div
+          className="canvas-grid"
+          style={{
+            backgroundSize: `${majorGrid}px ${majorGrid}px, ${majorGrid}px ${majorGrid}px, ${minorGrid}px ${minorGrid}px, ${minorGrid}px ${minorGrid}px`,
+            backgroundPosition: `${viewport.x}px ${viewport.y}px`,
+          }}
+        />
         <div
           className="world"
           style={{
@@ -834,7 +873,7 @@ export default function App() {
           </div>
           <div>
             <h1>文本召回画布</h1>
-            <p>2D 地图 · 所有文本标记在同一张坐标图上</p>
+            <p>2D 投影地图 · 所有文本标记在同一张坐标图上</p>
           </div>
         </div>
         <div className="toolbar">
@@ -931,7 +970,7 @@ export default function App() {
           <div className="inspector-body">
             <p className="lead">
               这是一张 2D 地图：所有 text 都按当前映射的两个坐标标记在图上；agent
-              不占文本节点，只以访问锚点（球头 pin）出现在地图上。
+              不占文本节点，只以一个小球锚点出现在地图上。
             </p>
 
             <div className="formula-card">
@@ -1122,12 +1161,12 @@ export default function App() {
             </label>
             <div className="meta-line">
               锚点坐标 <b>{Math.round(selectedAgent.x)}, {Math.round(selectedAgent.y)}</b>{' '}
-              · 拖动地图上的球头 pin 可修改
+              · 拖动地图上的小球锚点可修改
             </div>
 
             <div className="section-title">
               <span>该 agent 查看的坐标（仅 2 个）</span>
-              <span className="section-meta">球极化</span>
+              <span className="section-meta">2D 投影</span>
             </div>
             <div className="map-select-grid">
               <label className="field compact">
