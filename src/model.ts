@@ -97,6 +97,7 @@ export type PairProjection = ScreenProjection & {
 
 export const SPHERE_SCALE = 1;
 export const BASE_FOCAL_SCALE = 400;
+export const INITIAL_ZOOM = 0.55;
 export const MIN_ZOOM = 0.25;
 export const MAX_ZOOM = 8;
 export const MAX_COORDINATE = 100000;
@@ -295,7 +296,7 @@ export function cameraLookingAt(target: Vec3, zoom = 1): Camera {
 }
 
 export function createInitialCamera(): Camera {
-  return { q: { ...IDENTITY_QUAT }, zoom: 1 };
+  return { q: { ...IDENTITY_QUAT }, zoom: INITIAL_ZOOM };
 }
 
 /* ---------- Riemann-sphere stereographic projection ---------- */
@@ -441,6 +442,83 @@ export function projectPair(
     magnitude,
     atInfinity,
   };
+}
+
+export type PairFieldProjection = {
+  xs: Float64Array;
+  ys: Float64Array;
+  /** bit 0 = visible, bit 1 = at infinity */
+  flags: Uint8Array;
+};
+
+/**
+ * Allocation-light bulk variant of projectPair for tens of thousands of cards.
+ * Uses the exact same stereographic formula and clip rules as projectPair.
+ */
+export function projectPairField(
+  as: ArrayLike<number>,
+  bs: ArrayLike<number>,
+  camera: Camera,
+  metrics: ViewportMetrics,
+): PairFieldProjection {
+  const n = as.length;
+  const xs = new Float64Array(n);
+  const ys = new Float64Array(n);
+  const flags = new Uint8Array(n);
+  const qw = camera.q.w;
+  const qx = camera.q.x;
+  const qy = camera.q.y;
+  const qz = camera.q.z;
+  const focal = metrics.baseScale * camera.zoom;
+  const margin = Math.max(metrics.width, metrics.height) * 1.4;
+  const minX = -margin;
+  const maxX = metrics.width + margin;
+  const minY = -margin;
+  const maxY = metrics.height + margin;
+
+  for (let i = 0; i < n; i += 1) {
+    const rawA = as[i];
+    const rawB = bs[i];
+    const a = Number.isFinite(rawA) ? rawA : 0;
+    const b = Number.isFinite(rawB) ? rawB : 0;
+    const r2 = a * a + b * b;
+    const atInfinity = r2 < 1e-24;
+    let px: number;
+    let py: number;
+    let pz: number;
+    if (atInfinity) {
+      px = 0;
+      py = 0;
+      pz = 1;
+    } else {
+      const denom = 1 + r2;
+      px = (2 * a) / denom;
+      py = (2 * b) / denom;
+      pz = (1 - r2) / denom;
+    }
+    const tx = 2 * (qy * pz - qz * py);
+    const ty = 2 * (qz * px - qx * pz);
+    const tz = 2 * (qx * py - qy * px);
+    const rx = px + qw * tx + (qy * tz - qz * ty);
+    const ry = py + qw * ty + (qz * tx - qx * tz);
+    const rz = pz + qw * tz + (qx * ty - qy * tx);
+    const denom = 1 - rz;
+    const bitInf = atInfinity ? 2 : 0;
+    if (rz >= BACK_POLE_CLIP_Z || denom < 1e-6) {
+      flags[i] = bitInf;
+      continue;
+    }
+    const x = metrics.cx + focal * (rx / denom);
+    const y = metrics.cy - focal * (ry / denom);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < minX || x > maxX || y < minY || y > maxY) {
+      flags[i] = bitInf;
+      continue;
+    }
+    xs[i] = x;
+    ys[i] = y;
+    flags[i] = 1 | bitInf;
+  }
+  return { xs, ys, flags };
 }
 
 /**

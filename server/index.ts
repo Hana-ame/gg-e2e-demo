@@ -3,8 +3,8 @@ import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { normalizeState } from '../src/model.ts';
-import { openCanvasDb } from './db.ts';
+import { normalizeState, type AgentAnchor, type Dimension } from '../src/model.ts';
+import { openCanvasDb, type CardPatch, type NewCardInput } from './db.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = resolve(ROOT, 'dist');
@@ -12,7 +12,7 @@ const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 8789);
 const DB_PATH = process.env.TEXT_RECALL_DB || resolve(ROOT, 'data', 'text-recall.db');
 const API_ONLY = process.argv.includes('--api-only');
-const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_BODY_BYTES = 64 * 1024 * 1024;
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -58,7 +58,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 
 async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   if (url.pathname === '/api/health' && req.method === 'GET') {
-    sendJson(res, 200, { ok: true, engine: 'sqlite', database: DB_PATH });
+    sendJson(res, 200, { ok: true, engine: 'sqlite', database: DB_PATH, stats: db.getStats() });
     return;
   }
 
@@ -96,7 +96,167 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     return;
   }
 
+  if (url.pathname === '/api/cards') {
+    if (req.method === 'GET') {
+      const limit = Number(url.searchParams.get('limit') || 50);
+      const offset = Number(url.searchParams.get('offset') || 0);
+      const result = db.searchCards({
+        query: url.searchParams.get('q') || '',
+        limit: Number.isFinite(limit) ? limit : 50,
+        offset: Number.isFinite(offset) ? offset : 0,
+        includeArchived: url.searchParams.get('archived') === 'true',
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+    if (req.method === 'POST') {
+      const raw = await readJsonBody(req);
+      const record = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+      if (!record) {
+        sendJson(res, 400, { error: 'Expected a JSON card object.' });
+        return;
+      }
+      const values = parseValuesInput(record.values);
+      const input: NewCardInput = {
+        id: typeof record.id === 'string' ? record.id : undefined,
+        title: typeof record.title === 'string' ? record.title : undefined,
+        path: typeof record.path === 'string' ? record.path : undefined,
+        summary: typeof record.summary === 'string' ? record.summary : undefined,
+        sourceHash: typeof record.sourceHash === 'string' ? record.sourceHash : undefined,
+        createdAt: typeof record.createdAt === 'number' ? record.createdAt : undefined,
+        updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : undefined,
+        values,
+      };
+      const card = db.createCard(input);
+      sendJson(res, 201, card);
+      return;
+    }
+    res.setHeader('Allow', 'GET, POST');
+    sendJson(res, 405, { error: 'Method not allowed.' });
+    return;
+  }
+
+  const cardMatch = /^\/api\/cards\/(.+)$/.exec(url.pathname);
+  if (cardMatch) {
+    const cardId = decodeURIComponent(cardMatch[1]);
+    if (req.method === 'GET') {
+      const card = db.getCard(cardId);
+      if (!card) {
+        sendJson(res, 404, { error: 'Card not found.' });
+        return;
+      }
+      sendJson(res, 200, card);
+      return;
+    }
+    if (req.method === 'PATCH') {
+      const raw = await readJsonBody(req);
+      const record = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+      if (!record) {
+        sendJson(res, 400, { error: 'Expected a JSON card patch object.' });
+        return;
+      }
+      const patch: CardPatch = {};
+      if (record.title !== undefined) patch.title = String(record.title);
+      if (record.path !== undefined) patch.path = String(record.path);
+      if (record.summary !== undefined) patch.summary = String(record.summary);
+      if (record.sourceHash !== undefined) patch.sourceHash = String(record.sourceHash);
+      if (record.updatedAt !== undefined) patch.updatedAt = Number(record.updatedAt);
+      if (record.archived !== undefined) patch.archived = record.archived === true;
+      if (record.values !== undefined) patch.values = parseValuesInput(record.values);
+      const card = db.updateCard(cardId, patch);
+      sendJson(res, 200, card);
+      return;
+    }
+    if (req.method === 'DELETE') {
+      const deleted = db.deleteCard(cardId);
+      if (!deleted) {
+        sendJson(res, 404, { error: 'Card not found.' });
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    res.setHeader('Allow', 'GET, PATCH, DELETE');
+    sendJson(res, 405, { error: 'Method not allowed.' });
+    return;
+  }
+
+  if (url.pathname === '/api/dimensions' && req.method === 'PUT') {
+    const raw = await readJsonBody(req);
+    const record = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+    const list = Array.isArray(raw) ? raw : record && Array.isArray(record.dimensions) ? record.dimensions : null;
+    if (!list) {
+      sendJson(res, 400, { error: 'Expected a dimensions array.' });
+      return;
+    }
+    const dimensions: Dimension[] = list.map((item, index) => {
+      const row = item && typeof item === 'object' && !Array.isArray(item) ? (item as Record<string, unknown>) : {};
+      return {
+        id: String(row.id ?? `dim-${index}`),
+        name: String(row.name ?? `维度 ${index + 1}`),
+        color: String(row.color ?? '#9db3ac'),
+        owner: row.owner === 'auto' ? 'auto' : 'manual',
+      };
+    });
+    sendJson(res, 200, { dimensions: db.setDimensions(dimensions) });
+    return;
+  }
+
+  if (url.pathname === '/api/view' && req.method === 'PUT') {
+    const raw = await readJsonBody(req);
+    const record = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+    if (typeof record.dimX !== 'string' || typeof record.dimY !== 'string') {
+      sendJson(res, 400, { error: 'Expected dimX and dimY strings.' });
+      return;
+    }
+    sendJson(res, 200, { view: db.setView({ dimX: record.dimX, dimY: record.dimY }) });
+    return;
+  }
+
+  if (url.pathname === '/api/anchors' && req.method === 'PUT') {
+    const raw = await readJsonBody(req);
+    const record = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+    const list = Array.isArray(raw) ? raw : record && Array.isArray(record.anchors) ? record.anchors : null;
+    if (!list) {
+      sendJson(res, 400, { error: 'Expected an anchors array.' });
+      return;
+    }
+    const anchors: AgentAnchor[] = list.map((item, index) => {
+      const row = item && typeof item === 'object' && !Array.isArray(item) ? (item as Record<string, unknown>) : {};
+      return {
+        id: String(row.id ?? `anchor-${index}`),
+        name: String(row.name ?? `访问锚点 ${index + 1}`),
+        a: Number(row.a) || 0,
+        b: Number(row.b) || 0,
+        dimX: String(row.dimX ?? ''),
+        dimY: String(row.dimY ?? ''),
+      };
+    });
+    sendJson(res, 200, { anchors: db.replaceAnchors(anchors) });
+    return;
+  }
+
   sendJson(res, 404, { error: 'Unknown API endpoint.' });
+}
+
+function parseValuesInput(value: unknown): Record<string, number> | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    const error = new Error('values must be an object of dimension numbers.') as Error & { statusCode?: number };
+    error.statusCode = 400;
+    throw error;
+  }
+  const out: Record<string, number> = {};
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    const num = Number(raw);
+    if (!Number.isFinite(num)) {
+      const error = new Error(`Invalid numeric value for dimension ${key}.`) as Error & { statusCode?: number };
+      error.statusCode = 400;
+      throw error;
+    }
+    out[key] = num;
+  }
+  return out;
 }
 
 async function serveFile(res: ServerResponse, filePath: string): Promise<void> {

@@ -1,4 +1,17 @@
-import type { CanvasState } from './model';
+import type {
+  AgentAnchor,
+  CanvasState,
+  Dimension,
+  TextItem,
+} from './model';
+import type { CanvasDiff } from './sync';
+
+export type RemoteCard = TextItem & { archived?: boolean };
+
+export type CardSearchResponse = {
+  total: number;
+  items: RemoteCard[];
+};
 
 async function readErrorMessage(response: Response): Promise<string> {
   try {
@@ -10,30 +23,180 @@ async function readErrorMessage(response: Response): Promise<string> {
   return `HTTP ${response.status}`;
 }
 
-export async function fetchCanvasState(signal?: AbortSignal): Promise<CanvasState> {
-  const response = await fetch('/api/state', {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    cache: 'no-store',
-    signal,
-  });
+async function requestJson<T>(
+  url: string,
+  init: RequestInit,
+  failurePrefix: string,
+): Promise<T> {
+  const response = await fetch(url, init);
   if (!response.ok) {
-    throw new Error(`本地数据库请求失败：${await readErrorMessage(response)}`);
+    throw new Error(`${failurePrefix}：${await readErrorMessage(response)}`);
   }
-  return (await response.json()) as CanvasState;
+  return (await response.json()) as T;
+}
+
+export async function fetchCanvasState(signal?: AbortSignal): Promise<CanvasState> {
+  return requestJson<CanvasState>(
+    '/api/state',
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal,
+    },
+    '本地数据库请求失败',
+  );
 }
 
 export async function putCanvasState(
   state: CanvasState,
   options: { keepalive?: boolean } = {},
 ): Promise<void> {
-  const response = await fetch('/api/state', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(state),
-    keepalive: options.keepalive === true,
-  });
-  if (!response.ok) {
-    throw new Error(`本地数据库保存失败：${await readErrorMessage(response)}`);
+  await requestJson<{ ok: boolean }>(
+    '/api/state',
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(state),
+      keepalive: options.keepalive === true,
+    },
+    '本地数据库保存失败',
+  );
+}
+
+export async function searchCards(
+  query: string,
+  options: { limit?: number; offset?: number; signal?: AbortSignal } = {},
+): Promise<CardSearchResponse> {
+  const params = new URLSearchParams();
+  params.set('q', query);
+  params.set('limit', String(options.limit ?? 40));
+  if (options.offset) params.set('offset', String(options.offset));
+  return requestJson<CardSearchResponse>(
+    `/api/cards?${params.toString()}`,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal: options.signal,
+    },
+    '搜索知识卡片失败',
+  );
+}
+
+function cleanValues(
+  values: Record<string, number>,
+  dimensions: Dimension[],
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const dim of dimensions) {
+    const value = values[dim.id];
+    out[dim.id] = Number.isFinite(value) ? value : 0;
+  }
+  return out;
+}
+
+/**
+ * Sends only the incremental changes between the last saved snapshot and the
+ * current canvas state. Dragging one card is a single small PATCH, not a full
+ * state upload, so the canvas stays usable with a large local card library.
+ */
+export async function applyCanvasDiff(
+  diff: CanvasDiff,
+  dimensions: Dimension[],
+  options: { keepalive?: boolean } = {},
+): Promise<void> {
+  const keepalive = options.keepalive === true;
+
+  if (diff.dimensionsChanged) {
+    await requestJson<{ dimensions: Dimension[] }>(
+      '/api/dimensions',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dimensions }),
+        keepalive,
+      },
+      '保存维度失败',
+    );
+  }
+
+  for (const card of diff.createdCards) {
+    await requestJson<RemoteCard>(
+      '/api/cards',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: card.id,
+          title: card.title,
+          path: card.path,
+          summary: card.summary,
+          sourceHash: card.sourceHash,
+          createdAt: card.createdAt,
+          updatedAt: card.updatedAt,
+          values: cleanValues(card.values, dimensions),
+        }),
+        keepalive,
+      },
+      '创建知识卡片失败',
+    );
+  }
+
+  for (const card of diff.updatedCards) {
+    await requestJson<RemoteCard>(
+      `/api/cards/${encodeURIComponent(card.id)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: card.title,
+          path: card.path,
+          summary: card.summary,
+          sourceHash: card.sourceHash,
+          updatedAt: card.updatedAt,
+          values: cleanValues(card.values, dimensions),
+        }),
+        keepalive,
+      },
+      '保存知识卡片失败',
+    );
+  }
+
+  for (const id of diff.deletedCardIds) {
+    await requestJson<{ ok: boolean }>(
+      `/api/cards/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        keepalive,
+      },
+      '删除知识卡片失败',
+    );
+  }
+
+  if (diff.anchorsChanged) {
+    await requestJson<{ anchors: AgentAnchor[] }>(
+      '/api/anchors',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ anchors: diff.anchors }),
+        keepalive,
+      },
+      '保存访问锚点失败',
+    );
+  }
+
+  if (diff.viewChanged) {
+    await requestJson<{ view: CanvasState['view'] }>(
+      '/api/view',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(diff.view),
+        keepalive,
+      },
+      '保存视角失败',
+    );
   }
 }

@@ -1,44 +1,102 @@
 # 文本召回画布
 
-一张全屏无边框的**动态黎曼球 + 实时球极投影** 2D 地图：所有 text 都是**知识卡片指针**（标题 + path + 极短说明 + 维度值），标记在投影平面上；agent 不占文本节点，只以紧凑的小球访问锚点出现。完整长文本留在 `E:\knowledge-base` 的 Markdown 原文里，按卡片写明的 `path` 去访问。
+一个**长期本地知识卡片管理系统**：本地 Node 服务 + SQLite 数据库保存轻量知识卡片指针（标题 + `path` + ≤120 字短说明 + 维度值），画布把它们投影到动态黎曼球 2D 地图上；完整长文本永远留在 `E:\knowledge-base` 的 Markdown 原文里，按卡片 `path` 访问。**不使用 localStorage，也不依赖 GitHub Pages 静态部署。**
 
-## 本地运行（SQLite 数据库）
-
-状态保存在本地 SQLite 数据库 `data/text-recall.db`（Node 22 内置 `node:sqlite`，无需额外数据库依赖），**不使用 localStorage**。
+## 本地运行
 
 ```bash
 npm ci
-npm run local      # 启动 http://127.0.0.1:8789：SQLite API + 前端（没有 dist 时自动挂 Vite 中间件）
+npm run local      # http://127.0.0.1:8789：SQLite API + 前端（没有 dist 时自动挂 Vite 中间件）
 ```
 
 其他方式：
 
 ```bash
 npm run build      # 生成 dist（CI 负责）
-npm run local      # 有 dist 时直接由本地服务托管构建产物 + /api
 npm run dev:api    # 仅启动 SQLite API（8789）
 npm run dev        # 仅启动 Vite（5173，/api 代理到 8789）
 ```
 
 环境变量：`PORT`（默认 `8789`）、`HOST`（默认 `127.0.0.1`）、`TEXT_RECALL_DB`（默认 `data/text-recall.db`）。
 
-后端接口：
+## 长期知识卡片生命周期
 
-- `GET /api/health`：服务与数据库状态
-- `GET /api/state`：读取维度、知识卡片、访问锚点和当前 X/Y 视角
-- `PUT /api/state`：在一个 SQLite 事务中写入完整画布状态（前端 320ms 防抖提交）
+- **唯一事实源**：`data/text-recall.db`（Node 22 内置 `node:sqlite`，WAL 模式，无需额外数据库依赖）。
+- **卡片字段**：`id`、`title`、`path`（相对知识库根的 POSIX 路径）、`summary`（≤120 字）、`source_hash`、`archived`、`created_at`、`updated_at` 与全部维度值。不存 Markdown 正文、历史版本或 embedding。
+- **维度所有权**：`dimensions.owner` 区分 `auto`（脚本拥有）与 `manual`（人拥有）。同步只重算 `auto-*` 维度，绝不覆盖人工拖过的 `manual` 维度与访问锚点。
+- **同步本地 KB**：
+
+```bash
+npm run sync:kb                                  # 默认扫描 notes/ 与 indexes/
+npm run sync:kb -- --fresh                       # 先重建空库（保留备份后再用）
+npm run sync:kb -- --dry-run                     # 只扫描不写库
+npm run sync:kb -- --dirs indexes                # 只同步索引层
+npm run sync:kb -- --kb-root /mnt/e/knowledge-base --db data/text-recall.db
+```
+
+同步规则：
+
+1. 1 篇 Markdown = 1 张卡片（`path` 为相对路径）；标题取 frontmatter `title` → 第一个标题 → 文件名；短说明取 `summary/description` → 首个普通段落 → 标题，统一截断 120 字；`sourceHash` 为正文 SHA-1 前 10 位。
+2. 自动维度（全部限制在 `[-2.5, 2.5]`，0 保留给 ∞/缺失）：`auto-time` 时间（按更新时间做百分位铺开，避免同日期堆叠）、`auto-link` 关联（出链数 log 归一 + 稳定抖动）、`auto-size` 篇幅（按字节 log 做百分位铺开）、`auto-kind` 类型（`indexes/` 2.5，`notes/` -2.5）。`--fresh` 重建后只保留 4 个自动维度，并补一个空的 `manual-focus`（关注）人工维度。
+3. **重命名/移动追踪**：旧 `path` 消失但 `sourceHash` 命中已有卡片时，原地更新 `path`，保留 `id` 和人工维度值。
+4. **缺失归档**：未匹配到的旧卡片标 `archived = 1`，画布默认隐藏；重新出现时自动恢复。`--no-archive` 可关闭归档。
+5. **人工字段安全**：同步事务只写 `auto-*` 维度值；人工维度、锚点位置、当前视角保持不变（首次建库/新增自动维度时默认切到 `auto-time × auto-size`）。
+6. **增量保存**：前端拖动/编辑只提交 diff（单卡 PATCH / 建卡 POST / 删卡 DELETE / 维度 PUT / 锚点 PUT / 视角 PUT），不会因为卡片库变大而每次上传整份状态。
+
+## MCP（agent 读写同一 SQLite 库）
+
+```bash
+npm run mcp        # stdio MCP server；TEXT_RECALL_DB 可指定数据库路径
+```
+
+MCP 客户端配置命令示例（把绝对路径换成本机仓库路径）：
+
+```json
+{
+  "mcpServers": {
+    "text-recall-canvas": {
+      "command": "npx",
+      "args": ["tsx", "/home/lumin/text-recall-canvas/server/mcp.ts"],
+      "env": { "TEXT_RECALL_DB": "/home/lumin/text-recall-canvas/data/text-recall.db" }
+    }
+  }
+}
+```
+
+工具：
+
+- `list_anchors`：列出全部维度、访问锚点与数据库统计；
+- `recall_by_anchor`：按命名锚点做大圆球面距离召回，返回 `id/title/path/summary/distance_rad/values`；
+- `recall_at`：按任意两维与 `(a, b)` 坐标召回；
+- `search_cards`：按标题 / path / 短说明全局搜索（可含归档）；
+- `get_card`：按 `id` 或 `path` 读单卡完整元数据；
+- `create_card`：新建知识卡片；
+- `update_card`：修改标题、短说明、`path`、`archived` 或维度值；
+- `set_card_position`：按 `dimX/dimY/a/b` 修改卡片坐标（等价于画布拖动）；
+- `delete_card`：删除卡片；
+- `upsert_anchor`：新建/修改命名访问锚点。
+
+拿到 `path` 后由 agent 用文件工具读取知识库原文；MCP 不返回长正文。
+
+## HTTP API
+
+- `GET /api/health`：状态与统计（active/archived 卡片数、维度数、锚点数）
+- `GET /api/state` / `PUT /api/state`：读取完整画布 / 整库导入快照（保留归档行）
+- `GET /api/cards?q=&limit=&offset=&archived=true`：SQLite 全局搜索
+- `POST /api/cards`、`GET/PATCH/DELETE /api/cards/:id`：单卡读取/写入（`path` 也可作为 `:id`）
+- `PUT /api/dimensions`、`PUT /api/view`、`PUT /api/anchors`：维度、视角、锚点
 - 非 `/api/*` 请求：有 `dist/index.html` 时托管静态页，否则走 Vite 中间件
 
-SQLite 表：`dimensions`（含 `owner=auto|manual`）、`cards`（`id/title/path/summary/source_hash/archived/created_at/updated_at`）、`card_values`、`anchors`、`settings`（`view`）。
+SQLite 表：`dimensions`、`cards`、`card_values`、`anchors`、`settings`。备份可直接复制 `data/text-recall.db*`（先停服务最稳），导出整库快照用 `curl http://127.0.0.1:8789/api/state`。
 
-## 规则
+## 画布规则
 
-- **知识卡片只有指针**：每张卡片只保存 `id`、`title`、`path`（相对知识库根的 POSIX 路径，如 `notes/example.md`）、`summary`（≤120 字）、`sourceHash`、时间戳和全部维度值；不存长正文。
-- **访问锚点**：agent 仅以约 `15px` 的小球锚点标记访问位置，坐标存在球面对应 `(a, b)` 空间中，可拖动。
-- **每次只映射两个坐标**：顶栏随时切换 `X / Y` 两个维度；其余维度不映射为坐标，只在右侧面板与召回列表中以数值显示。
-- **维度数量不限**：维度管理里可继续添加任意多个轴，新轴会给所有卡片补 `0`；`owner` 区分脚本自动轴与人工轴，后续脚本重算只应写 `auto` 轴。前 10 个轴用低饱和预设色，之后按黄金角生成低饱和色。
-- **重合点聚合**：落到同一屏幕点（尤其是大量 `(0,0)` 汇聚到北极 $\infty$ 点）的卡片不再叠成一堆标签，而是聚合成一个带数量的圆点；点击它可在右侧按标题/path/短说明搜索、分页展开并选取任意卡片。
-- **大量卡片**：渲染只保留视口附近的标记与标签；重叠点先按 12px 聚簇，仍然过密时自动增大聚合半径（最多约 700 个标记）；标签碰撞改用空间索引，密集时最多常驻 240 个标签，悬停/选中项始终优先显示；锚点召回列表分页加载；数据库写入做 320ms 防抖。
+- **只有知识卡片节点**：每张卡片是投影平面上的一个标记点，带标题、`path`、当前两维数值。
+- **访问锚点**：agent 仅以约 `15px` 的小球锚点出现，坐标存在球面 `(a, b)` 空间，可拖动。
+- **每次只映射两个坐标**：顶栏随时切换 X / Y；其余维度只在右侧面板与召回列表中显示数字。
+- **重合点聚合**：同一屏幕点（尤其大量 `(0,0)` → 北极 ∞）聚合成带数量 badge 的圆点，点击可在右侧搜索、分页展开。
+- **全局搜索**：右侧概览提供 SQLite 全局卡片搜索（标题/path/短说明），点击结果即选中并居中该卡片。
+- **大量卡片**：视口裁剪 + 34px 起自适应聚簇（标记上限 120 个，超过上限时增大聚簇半径）+ 空间索引标签避让（标签避开其它标签和聚合圆点，最多 240 标签）；拖拽/旋转用扁平数组投影与聚簇，避免大库卡顿。默认初始缩放 `0.55`，可直接滚轮放大查看局部卡片。
 - **动态黎曼球 + 球极投影**
 
   1. 数据球极化到单位球 $S^2$（$r^2 = a^2 + b^2$）：
@@ -47,8 +105,7 @@ SQLite 表：`dimensions`（含 `owner=auto|manual`）、`cards`（`id/title/pat
      P = (X, Y, Z) = \left(\frac{2a}{1 + r^2},\; \frac{2b}{1 + r^2},\; \frac{1 - r^2}{1 + r^2}\right)
      $$
 
-     - $(0, 0) \to$ 北极 $(0, 0, +1)$（无穷远点 $\infty$）；
-     - $\pm$大数 $\to$ 南极 $(0, 0, -1)$（默认视角中心原点），方向 $\operatorname{atan2}(b, a)$ 保留。
+     - $(0, 0) \to$ 北极 $(0, 0, +1)$（∞）；$\pm$大数 $\to$ 南极 $(0, 0, -1)$，方向 $\operatorname{atan2}(b, a)$ 保留。
 
   2. 随拖动旋转球面并实时球极投影到 2D 屏幕：
 
@@ -58,22 +115,8 @@ SQLite 表：`dimensions`（含 `owner=auto|manual`）、`cards`（`id/title/pat
      y = c_y - k\frac{Y'}{1 - Z'}
      $$
 
-     - 拖动空白区域 = 用单位四元数 $q$ 旋转球面并实时重算所有点与参考网格（不是 CSS 平移静态图）；
-     - 滚轮缩放 = 只调整焦距 $k = k_0 \cdot \text{zoom}$，不用 CSS `scale()` 缩放文字，标签始终按 1:1 屏幕像素清晰渲染；
-     - 拖动卡片标记 / 访问锚点 = 按当前视角的逆球极投影反算 `(a, b)`；
-     - 锚点召回 = 按黎曼球面大圆角距（rad）由近到远排序，不随视角旋转而漂移。
-
-## 界面
-
-- **主画布**：全屏无边框投影平面；由同一投影函数实时计算的 $b=0$ / $a=0$ 主轴、极淡等模长纬圈与对角经线（带背面极点裁剪断线，无飞线）。
-- **顶栏**：X / Y 轴维度选择器、添加知识卡片、添加访问锚点、维度管理、看 $\infty$ 点、回到原点视角。
-- **缓慢旋转**：左下角“顺时针 / 逆时针”按钮让整张投影地图绕屏幕中心缓慢转动（约 72 秒一圈）；再次点击当前方向停止，切换方向直接反向；拖动地图/标记或重置视角/看 $\infty$ 会停止。
-- **右侧检查器**：
-  - 投影概览：投影公式、访问锚点列表、快捷操作；
-  - 选中知识卡片：编辑标题、`path`（一键复制）、≤120 字短说明与**全部维度**数值，支持居中查看与删除；
-  - 选中访问锚点：修改名称、选择该 agent 查看的两个维度、查看按球面角距排序的召回列表（同时展示其余维度数值；大列表分页加载）；
-  - 重合点簇：当点击聚合圆点时，在右侧展示该簇内卡片，支持按标题/path/短说明搜索与分页展开。
-- **首次连接**：页面启动时请求本地 `GET /api/state`；依赖 `npm run local`，旧的 GitHub Pages 静态部署已移除。
+     - 拖空白 = 单位四元数旋转；滚轮 = 改焦距 $k$（不缩放文字）；拖卡片/锚点 = 逆球极投影反算 `(a, b)`；
+     - 锚点召回 = 按黎曼球面大圆角距排序，不随视角旋转漂移。
 
 ## 检查与构建
 
@@ -82,4 +125,3 @@ npm run typecheck
 npm test
 npm run build      # 在 CI（GitHub Actions）执行
 ```
-

@@ -1,0 +1,182 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openCanvasDb } from '../server/db.ts';
+
+type JsonRecord = Record<string, unknown>;
+
+function parseToolPayload(response: JsonRecord): JsonRecord {
+  const result = response.result as JsonRecord | undefined;
+  const content = result?.content as Array<{ type?: string; text?: string }> | undefined;
+  assert.ok(content && content[0]?.text, 'tool result should contain text content');
+  return JSON.parse(content[0].text) as JsonRecord;
+}
+
+test('MCP stdio server lists anchors, searches and modifies cards, positions and anchors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tr-mcp-'));
+  const dbPath = join(dir, 'mcp.db');
+  const db = openCanvasDb(dbPath);
+  try {
+    const card = db.createCard({
+      title: 'MCP 测试卡片',
+      path: 'notes/mcp-test.md',
+      summary: 'MCP 初始摘要',
+      values: { 'dim-semantic': 0.5, 'dim-time': 0.5 },
+    });
+    assert.ok(card.id);
+  } finally {
+    db.close();
+  }
+
+  const child = spawn(process.execPath, ['--import', 'tsx', 'server/mcp.ts'], {
+    cwd: process.cwd(),
+    env: { ...process.env, TEXT_RECALL_DB: dbPath },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let buffer = '';
+  let nextId = 1;
+  const pending = new Map<number, { resolve: (value: JsonRecord) => void; reject: (error: Error) => void }>();
+
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk: string) => {
+    buffer += chunk;
+    let newline = buffer.indexOf('\n');
+    while (newline >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      newline = buffer.indexOf('\n');
+      if (!line) continue;
+      try {
+        const message = JSON.parse(line) as JsonRecord;
+        const id = typeof message.id === 'number' ? message.id : null;
+        if (id !== null && pending.has(id)) {
+          const waiter = pending.get(id)!;
+          pending.delete(id);
+          waiter.resolve(message);
+        }
+      } catch {
+        // Ignore non-JSON lines.
+      }
+    }
+  });
+  child.stderr.resume();
+
+  const request = (method: string, params: JsonRecord = {}): Promise<JsonRecord> =>
+    new Promise((resolve, reject) => {
+      const id = nextId;
+      nextId += 1;
+      pending.set(id, { resolve, reject });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  try {
+    const init = await request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test', version: '1.0.0' },
+    });
+    assert.ok((init.result as JsonRecord)?.serverInfo);
+
+    const tools = await request('tools/list');
+    const names = ((tools.result as JsonRecord).tools as Array<{ name: string }>).map((tool) => tool.name);
+    for (const expected of [
+      'list_anchors',
+      'recall_by_anchor',
+      'recall_at',
+      'search_cards',
+      'get_card',
+      'create_card',
+      'update_card',
+      'set_card_position',
+      'delete_card',
+      'upsert_anchor',
+    ]) {
+      assert.ok(names.includes(expected), `missing MCP tool ${expected}`);
+    }
+
+    const list = parseToolPayload(await request('tools/call', { name: 'list_anchors', arguments: {} }));
+    assert.ok(Array.isArray(list.anchors));
+    assert.ok(Array.isArray(list.dimensions));
+    assert.equal((list.stats as JsonRecord).activeCards, 7);
+
+    const searched = parseToolPayload(
+      await request('tools/call', { name: 'search_cards', arguments: { query: 'mcp-test' } }),
+    );
+    const found = (searched.items as Array<JsonRecord>)[0];
+    assert.equal(found.path, 'notes/mcp-test.md');
+
+    const moved = parseToolPayload(
+      await request('tools/call', {
+        name: 'set_card_position',
+        arguments: {
+          path: 'notes/mcp-test.md',
+          dimX: 'dim-semantic',
+          dimY: 'dim-time',
+          a: 2.25,
+          b: -1.5,
+        },
+      }),
+    );
+    const movedValues = ((moved.card as JsonRecord).values as Record<string, number>);
+    assert.equal(movedValues['dim-semantic'], 2.25);
+    assert.equal(movedValues['dim-time'], -1.5);
+
+    const updated = parseToolPayload(
+      await request('tools/call', {
+        name: 'update_card',
+        arguments: {
+          path: 'notes/mcp-test.md',
+          summary: 'MCP 更新摘要',
+        },
+      }),
+    );
+    assert.equal((updated.card as JsonRecord).summary, 'MCP 更新摘要');
+
+    const anchor = parseToolPayload(
+      await request('tools/call', {
+        name: 'upsert_anchor',
+        arguments: {
+          name: 'MCP 测试锚点',
+          a: 2.25,
+          b: -1.5,
+          dimX: 'dim-semantic',
+          dimY: 'dim-time',
+        },
+      }),
+    );
+    assert.ok((anchor.anchor as JsonRecord).id);
+
+    const recalled = parseToolPayload(
+      await request('tools/call', {
+        name: 'recall_by_anchor',
+        arguments: { anchor: 'MCP 测试锚点', top_k: 3 },
+      }),
+    );
+    const recalledItems = recalled.items as Array<JsonRecord>;
+    assert.equal(recalledItems[0].path, 'notes/mcp-test.md');
+    assert.ok((recalledItems[0].distance_rad as number) < 0.01);
+
+    const deleted = parseToolPayload(
+      await request('tools/call', { name: 'delete_card', arguments: { path: 'notes/mcp-test.md' } }),
+    );
+    assert.equal(deleted.deleted, true);
+
+    const missing = await request('tools/call', {
+      name: 'get_card',
+      arguments: { path: 'notes/mcp-test.md' },
+    });
+    assert.equal((missing.result as JsonRecord).isError, true);
+  } finally {
+    child.stdin.end();
+    child.kill();
+    await new Promise((resolve) => {
+      child.once('exit', resolve);
+      setTimeout(resolve, 1500);
+    });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -16,17 +16,23 @@ import {
   Plus,
   RotateCcw,
   RotateCw,
+  Search,
   Trash2,
   X,
 } from 'lucide-react';
-import { fetchCanvasState, putCanvasState } from './api';
+import {
+  applyCanvasDiff,
+  fetchCanvasState,
+  searchCards,
+  type RemoteCard,
+} from './api';
+import { diffCanvasState, hasCanvasDiff } from './sync';
 import {
   addDimensionToState,
   BASE_FOCAL_SCALE,
   CARD_SUMMARY_MAX_LENGTH,
   cameraLookingAt,
   clampZoom,
-  clusterScreenPoints,
   computeAnchorRecall,
   createAgentAnchor,
   createDefaultState,
@@ -41,8 +47,8 @@ import {
   normalizeState,
   pairToSphere,
   projectPair,
+  projectPairField,
   projectSphereToScreen,
-  projectText,
   rotateCameraByDrag,
   rotateCameraByScreenRotation,
   roundValue,
@@ -146,9 +152,10 @@ type LabelItem = {
   priority?: number;
 };
 
-const CLUSTER_RADIUS = 12;
-const DENSE_CLUSTER_RADII = [24, 36, 48, 64];
-const MAX_MAP_MARKERS = 700;
+type MarkerPointView = Pick<TextMapPoint, 'a' | 'b' | 'x' | 'y' | 'visible' | 'atInfinity'>;
+
+const CLUSTER_RADIUS = 34;
+const MAX_MAP_MARKERS = 120;
 const MAX_MAP_LABELS = 240;
 const MAP_MARKER_MARGIN = 48;
 const LABEL_INDEX_CELL = 88;
@@ -169,7 +176,7 @@ function estimateLineWidth(text: string, fontSize: number): number {
   return width;
 }
 
-function estimateTextLabelWidth(text: TextItem, point: TextMapPoint, dimX: Dimension, dimY: Dimension): number {
+function estimateTextLabelWidth(text: TextItem, point: MarkerPointView, dimX: Dimension, dimY: Dimension): number {
   const titleWidth = estimateLineWidth(text.title || '未命名卡片', 17);
   const meta = `${dimX.name} ${formatValue(point.a)} · ${dimY.name} ${formatValue(point.b)}${point.atInfinity ? ' · ∞' : ''}`;
   const metaWidth = estimateLineWidth(meta, 13.5);
@@ -210,6 +217,91 @@ function isWithinMarkerBounds(x: number, y: number, metrics: ViewportMetrics): b
 
 function clampNum(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
+}
+
+type FastClusters = {
+  count: number;
+  centerX: Float64Array;
+  centerY: Float64Array;
+  counts: Int32Array;
+  infinityCounts: Int32Array;
+  firstIndex: Int32Array;
+  assignment: Int32Array;
+};
+
+/** Greedy screen-space clustering over flat projection arrays (no per-point objects). */
+function clusterProjectedFast(
+  xs: Float64Array,
+  ys: Float64Array,
+  flags: Uint8Array,
+  radiusPx: number,
+  metrics: ViewportMetrics,
+): FastClusters {
+  const n = xs.length;
+  const radius = Math.max(1, radiusPx);
+  const radius2 = radius * radius;
+  const cell = radius;
+  const buckets = new Map<number, number[]>();
+  const centerX = new Float64Array(n);
+  const centerY = new Float64Array(n);
+  const counts = new Int32Array(n);
+  const infinityCounts = new Int32Array(n);
+  const firstIndex = new Int32Array(n);
+  const assignment = new Int32Array(n);
+  assignment.fill(-1);
+  let count = 0;
+  const key = (cx: number, cy: number) => (cx + 4096) * 8192 + (cy + 4096);
+
+  for (let i = 0; i < n; i += 1) {
+    if ((flags[i] & 1) === 0) continue;
+    const x = xs[i];
+    const y = ys[i];
+    if (
+      x < -MAP_MARKER_MARGIN ||
+      x > metrics.width + MAP_MARKER_MARGIN ||
+      y < -MAP_MARKER_MARGIN ||
+      y > metrics.height + MAP_MARKER_MARGIN
+    ) continue;
+    const cx = Math.floor(x / cell);
+    const cy = Math.floor(y / cell);
+    let best = -1;
+    let bestD2 = radius2;
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const bucket = buckets.get(key(cx + dx, cy + dy));
+        if (!bucket) continue;
+        for (let bi = 0; bi < bucket.length; bi += 1) {
+          const k = bucket[bi];
+          const ddx = centerX[k] - x;
+          const ddy = centerY[k] - y;
+          const d2 = ddx * ddx + ddy * ddy;
+          if (d2 <= bestD2) {
+            bestD2 = d2;
+            best = k;
+          }
+        }
+      }
+    }
+    if (best >= 0) {
+      assignment[i] = best;
+      counts[best] += 1;
+      if ((flags[i] & 2) !== 0) infinityCounts[best] += 1;
+    } else {
+      const k = count;
+      count += 1;
+      centerX[k] = x;
+      centerY[k] = y;
+      firstIndex[k] = i;
+      counts[k] = 1;
+      infinityCounts[k] = (flags[i] & 2) !== 0 ? 1 : 0;
+      assignment[i] = k;
+      const bucketKey = key(cx, cy);
+      const bucket = buckets.get(bucketKey);
+      if (bucket) bucket.push(k);
+      else buckets.set(bucketKey, [k]);
+    }
+  }
+  return { count, centerX, centerY, counts, infinityCounts, firstIndex, assignment };
 }
 
 class LabelSpatialIndex {
@@ -257,10 +349,23 @@ class LabelSpatialIndex {
   }
 }
 
-function computeLabelPlacements(items: LabelItem[], metrics: ViewportMetrics): Map<string, LabelOffset> {
+function computeLabelPlacements(
+  items: LabelItem[],
+  metrics: ViewportMetrics,
+  markerObstacles: { x: number; y: number }[] = [],
+): Map<string, LabelOffset> {
   const result = new Map<string, LabelOffset>();
   const placedIndex = new LabelSpatialIndex(LABEL_INDEX_CELL);
   const pointIndex = new LabelSpatialIndex(LABEL_INDEX_CELL);
+  markerObstacles.forEach((marker, index) => {
+    placedIndex.insert({
+      key: `marker:${index}`,
+      x: marker.x - 18,
+      y: marker.y - 18,
+      w: 36,
+      h: 36,
+    });
+  });
   for (const item of items) {
     pointIndex.insert({
       key: item.key,
@@ -356,6 +461,10 @@ function computeLabelPlacements(items: LabelItem[], metrics: ViewportMetrics): M
         best = candidate;
       }
     }
+
+    // Ordinary crowded labels are hidden instead of drawn on top of each other.
+    // Selected, hovered, open-cluster and anchor labels stay forced on top.
+    if (bestCost >= 5000 && (item.priority ?? 5) >= 3) continue;
 
     result.set(item.key, best);
     placedIndex.insert({ key: item.key, x: item.x + best.dx, y: item.y + best.dy, w, h });
@@ -679,7 +788,7 @@ function TextMarkerView({
   onHover,
 }: {
   text: TextItem;
-  point: TextMapPoint;
+  point: MarkerPointView;
   dimX: Dimension;
   dimY: Dimension;
   selected: boolean;
@@ -855,6 +964,14 @@ export default function App() {
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [saveError, setSaveError] = useState<string | null>(null);
   const skipNextSaveRef = useRef(true);
+  const savedStateRef = useRef<CanvasState | null>(null);
+  const savingRef = useRef(false);
+  const saveQueuedRef = useRef(false);
+  const [globalSearchQuery, setGlobalSearchQuery] = useState('');
+  const [globalSearchResults, setGlobalSearchResults] = useState<RemoteCard[]>([]);
+  const [globalSearchTotal, setGlobalSearchTotal] = useState(0);
+  const [globalSearchLoading, setGlobalSearchLoading] = useState(false);
+  const [globalSearchError, setGlobalSearchError] = useState<string | null>(null);
   const [selection, setSelection] = useState<Selection>(null);
   const [selectedClusterIds, setSelectedClusterIds] = useState<string[] | null>(null);
   const [clusterQuery, setClusterQuery] = useState('');
@@ -862,6 +979,7 @@ export default function App() {
   const [recallLimit, setRecallLimit] = useState(50);
   const [camera, setCamera] = useState<Camera>(() => createInitialCamera());
   const [rotationDirection, setRotationDirection] = useState<RotationDirection | null>(null);
+  const [movingCanvas, setMovingCanvas] = useState(false);
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1440,
     height: typeof window !== 'undefined' ? window.innerHeight : 900,
@@ -873,14 +991,52 @@ export default function App() {
   const stateRef = useRef(state);
   stateRef.current = state;
 
+  const runSave = async () => {
+    if (savingRef.current) {
+      saveQueuedRef.current = true;
+      return;
+    }
+    savingRef.current = true;
+    try {
+      for (let guard = 0; guard < 100; guard += 1) {
+        const saved = savedStateRef.current;
+        if (!saved) break;
+        const next = stateRef.current;
+        if (saved === next) break;
+        const diff = diffCanvasState(saved, next);
+        if (!hasCanvasDiff(diff)) {
+          savedStateRef.current = next;
+          continue;
+        }
+        setSaveStatus('saving');
+        setSaveError(null);
+        await applyCanvasDiff(diff, next.dimensions);
+        savedStateRef.current = next;
+        if (savedStateRef.current === stateRef.current) break;
+      }
+      if (savedStateRef.current === stateRef.current) setSaveStatus('saved');
+    } catch (error: unknown) {
+      setSaveStatus('error');
+      setSaveError(error instanceof Error ? error.message : '保存失败');
+    } finally {
+      savingRef.current = false;
+      if (saveQueuedRef.current) {
+        saveQueuedRef.current = false;
+        if (savedStateRef.current !== stateRef.current) void runSave();
+      }
+    }
+  };
+
   // Load the canvas from the local SQLite service; never fall back to localStorage.
   useEffect(() => {
     const controller = new AbortController();
     setLoadError(null);
     fetchCanvasState(controller.signal)
       .then((remote) => {
+        const normalized = normalizeState(remote);
         skipNextSaveRef.current = true;
-        setState(normalizeState(remote));
+        savedStateRef.current = normalized;
+        setState(normalized);
         setSaveStatus('idle');
         setSaveError(null);
         setDbReady(true);
@@ -893,22 +1049,15 @@ export default function App() {
     return () => controller.abort();
   }, [loadAttempt]);
 
-  // Debounced writes go to the local SQLite service.
+  // Debounced incremental writes go to the local SQLite service.
   useEffect(() => {
     if (!dbReady) return;
     if (skipNextSaveRef.current) {
       skipNextSaveRef.current = false;
       return;
     }
-    setSaveStatus('saving');
-    setSaveError(null);
     const handle = window.setTimeout(() => {
-      putCanvasState(state)
-        .then(() => setSaveStatus('saved'))
-        .catch((error: unknown) => {
-          setSaveStatus('error');
-          setSaveError(error instanceof Error ? error.message : '保存失败');
-        });
+      void runSave();
     }, 320);
     return () => window.clearTimeout(handle);
   }, [state, dbReady]);
@@ -916,7 +1065,18 @@ export default function App() {
   useEffect(() => {
     if (!dbReady) return;
     const flush = () => {
-      void putCanvasState(stateRef.current, { keepalive: true }).catch(() => undefined);
+      if (savingRef.current) return;
+      const saved = savedStateRef.current;
+      if (!saved) return;
+      const next = stateRef.current;
+      if (saved === next) return;
+      const diff = diffCanvasState(saved, next);
+      if (!hasCanvasDiff(diff)) {
+        savedStateRef.current = next;
+        return;
+      }
+      savedStateRef.current = next;
+      void applyCanvasDiff(diff, next.dimensions, { keepalive: true }).catch(() => undefined);
     };
     window.addEventListener('pagehide', flush);
     window.addEventListener('beforeunload', flush);
@@ -925,6 +1085,40 @@ export default function App() {
       window.removeEventListener('beforeunload', flush);
     };
   }, [dbReady]);
+
+  // Search the full local knowledge-card library through the SQLite API.
+  useEffect(() => {
+    if (!dbReady) return;
+    const query = globalSearchQuery.trim();
+    if (!query) {
+      setGlobalSearchResults([]);
+      setGlobalSearchTotal(0);
+      setGlobalSearchError(null);
+      setGlobalSearchLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setGlobalSearchLoading(true);
+    setGlobalSearchError(null);
+    const handle = window.setTimeout(() => {
+      searchCards(query, { limit: 40, signal: controller.signal })
+        .then((result) => {
+          if (controller.signal.aborted) return;
+          setGlobalSearchResults(result.items);
+          setGlobalSearchTotal(result.total);
+          setGlobalSearchLoading(false);
+        })
+        .catch((error: unknown) => {
+          if (controller.signal.aborted) return;
+          setGlobalSearchError(error instanceof Error ? error.message : '搜索失败');
+          setGlobalSearchLoading(false);
+        });
+    }, 180);
+    return () => {
+      window.clearTimeout(handle);
+      controller.abort();
+    };
+  }, [globalSearchQuery, dbReady]);
 
   useEffect(() => {
     if (!rotationDirection) return;
@@ -994,13 +1188,25 @@ export default function App() {
     state.dimensions.find((dim) => dim.id === state.view.dimY) ?? state.dimensions[1];
   const highlightTextId = hoverTextId ?? (selectedText ? selectedText.id : null);
 
-  const projectedTexts = useMemo(
-    () =>
-      state.texts.map((text) => ({
-        text,
-        point: projectText(text, state.view.dimX, state.view.dimY, camera, metrics),
-      })),
-    [state.texts, state.view.dimX, state.view.dimY, camera, metrics],
+  const axisValues = useMemo(() => {
+    const n = state.texts.length;
+    const as = new Float64Array(n);
+    const bs = new Float64Array(n);
+    const dx = state.view.dimX;
+    const dy = state.view.dimY;
+    for (let i = 0; i < n; i += 1) {
+      const values = state.texts[i].values;
+      const a = values[dx];
+      const b = values[dy];
+      as[i] = Number.isFinite(a) ? a : 0;
+      bs[i] = Number.isFinite(b) ? b : 0;
+    }
+    return { as, bs };
+  }, [state.texts, state.view.dimX, state.view.dimY]);
+
+  const projection = useMemo(
+    () => projectPairField(axisValues.as, axisValues.bs, camera, metrics),
+    [axisValues, camera, metrics],
   );
 
   const projectedAgents = useMemo(
@@ -1013,39 +1219,69 @@ export default function App() {
   );
 
   const clusterView = useMemo(() => {
-    const entries = projectedTexts.filter(
-      ({ point }) =>
-        point.visible && isWithinMarkerBounds(point.x, point.y, metrics),
-    );
-    const byId = new Map<string, (typeof projectedTexts)[number]>();
-    const points: { id: string; x: number; y: number }[] = [];
-    for (const entry of entries) {
-      byId.set(entry.text.id, entry);
-      points.push({ id: entry.text.id, x: entry.point.x, y: entry.point.y });
+    const n = state.texts.length;
+    const { xs, ys, flags } = projection;
+    let inBounds = 0;
+    for (let i = 0; i < n; i += 1) {
+      if (
+        (flags[i] & 1) === 0 ||
+        xs[i] < -MAP_MARKER_MARGIN ||
+        xs[i] > metrics.width + MAP_MARKER_MARGIN ||
+        ys[i] < -MAP_MARKER_MARGIN ||
+        ys[i] > metrics.height + MAP_MARKER_MARGIN
+      ) continue;
+      inBounds += 1;
     }
 
-    let clusters = clusterScreenPoints(points, CLUSTER_RADIUS);
-    if (clusters.length > MAX_MAP_MARKERS) {
-      for (const radius of DENSE_CLUSTER_RADII) {
-        clusters = clusterScreenPoints(points, radius);
-        if (clusters.length <= MAX_MAP_MARKERS) break;
+    // One direct radius estimate avoids repeating the whole clustering pass for
+    // every zoom frame. If the estimate is still too dense, step it up at most twice.
+    let radius = Math.max(CLUSTER_RADIUS, Math.sqrt(inBounds) * 0.9);
+    let built = clusterProjectedFast(xs, ys, flags, radius, metrics);
+    for (let attempt = 0; built.count > MAX_MAP_MARKERS && attempt < 2; attempt += 1) {
+      radius *= 1.45;
+      built = clusterProjectedFast(xs, ys, flags, radius, metrics);
+    }
+
+    const idsByCluster: string[][] = new Array(built.count);
+    for (let k = 0; k < built.count; k += 1) idsByCluster[k] = [];
+    for (let i = 0; i < n; i += 1) {
+      const k = built.assignment[i];
+      if (k >= 0) idsByCluster[k].push(state.texts[i].id);
+    }
+
+    const byId = new Map<string, { text: TextItem; point: MarkerPointView }>();
+    const clusters = new Array<{
+      key: string;
+      x: number;
+      y: number;
+      ids: string[];
+      atInfinity: boolean;
+    }>(built.count);
+    for (let k = 0; k < built.count; k += 1) {
+      const ids = idsByCluster[k];
+      const x = built.centerX[k];
+      const y = built.centerY[k];
+      const atInfinity = built.infinityCounts[k] === built.counts[k];
+      const key = ids.length === 1 ? `text:${ids[0]}` : `cluster:${ids[0]}`;
+      if (ids.length === 1) {
+        const idx = built.firstIndex[k];
+        byId.set(ids[0], {
+          text: state.texts[idx],
+          point: {
+            a: axisValues.as[idx],
+            b: axisValues.bs[idx],
+            x,
+            y,
+            visible: true,
+            atInfinity,
+          },
+        });
       }
+      clusters[k] = { key, x, y, ids, atInfinity };
     }
 
-    return {
-      byId,
-      clusters: clusters.map((cluster) => ({
-        key:
-          cluster.ids.length === 1
-            ? `text:${cluster.ids[0]}`
-            : `cluster:${cluster.ids[0]}`,
-        x: cluster.x,
-        y: cluster.y,
-        ids: cluster.ids,
-        atInfinity: cluster.ids.every((id) => byId.get(id)?.point.atInfinity === true),
-      })),
-    };
-  }, [projectedTexts, metrics]);
+    return { byId, clusters };
+  }, [projection, state.texts, axisValues, metrics]);
 
   const visibleClusters = useMemo(
     () =>
@@ -1090,6 +1326,14 @@ export default function App() {
   const showingCluster = !selectedText && !selectedAgent && selectedClusterTexts.length > 0;
 
   const labelLayout = useMemo(() => {
+    // Hide map labels while the sphere is moving so they never bounce between
+    // collision candidates mid-drag; they reappear in stable spots on release.
+    if (movingCanvas || rotationDirection !== null) {
+      return {
+        placements: new Map<string, LabelOffset>(),
+        items: [] as LabelItem[],
+      };
+    }
     const items: LabelItem[] = [];
     const selectedId = selection?.kind === 'text' ? selection.id : null;
     const hoverId = hoverTextId;
@@ -1161,7 +1405,11 @@ export default function App() {
     }
 
     return {
-      placements: computeLabelPlacements(limited, metrics),
+      placements: computeLabelPlacements(
+        limited,
+        metrics,
+        visibleClusters.map((cluster) => ({ x: cluster.x, y: cluster.y })),
+      ),
       items: limited,
     };
   }, [
@@ -1177,6 +1425,8 @@ export default function App() {
     selectedAgent,
     hoverTextId,
     selectedClusterIds,
+    movingCanvas,
+    rotationDirection,
   ]);
 
   const leaderLines = useMemo(() => {
@@ -1201,8 +1451,10 @@ export default function App() {
       window.removeEventListener('pointerup', cleanup);
       window.removeEventListener('pointercancel', cleanup);
       document.body.classList.remove('is-dragging');
+      setMovingCanvas(false);
       up();
     };
+    setMovingCanvas(true);
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', cleanup);
     window.addEventListener('pointercancel', cleanup);
@@ -1361,6 +1613,21 @@ export default function App() {
 
   const focusSpherePoint = (p: Vec3) => {
     setCamera((current) => cameraLookingAt(p, current.zoom));
+  };
+
+  const focusSearchCard = (card: RemoteCard) => {
+    const text = state.texts.find((item) => item.id === card.id);
+    if (!text) return;
+    setRotationDirection(null);
+    setSelection({ kind: 'text', id: text.id });
+    setSelectedClusterIds(null);
+    setHoverTextId(null);
+    focusSpherePoint(
+      pairToSphere(
+        getValue(text, state.view.dimX),
+        getValue(text, state.view.dimY),
+      ),
+    );
   };
 
   const addText = () => {
@@ -1901,6 +2168,62 @@ export default function App() {
                 <strong>{state.dimensions.length}</strong>
                 <span>维度</span>
               </div>
+            </div>
+
+            <div className="card-search-block">
+              <div className="card-search-input-wrap">
+                <Search size={15} />
+                <input
+                  type="text"
+                  value={globalSearchQuery}
+                  onChange={(event) => setGlobalSearchQuery(event.target.value)}
+                  placeholder="搜索全部知识卡片：标题 / path / 短说明"
+                  aria-label="搜索全部知识卡片"
+                />
+              </div>
+              {globalSearchQuery.trim() && (
+                <div className="card-search-results">
+                  <div className="section-title">
+                    <span>搜索结果</span>
+                    <span className="section-meta">
+                      {globalSearchLoading
+                        ? '搜索中…'
+                        : `${globalSearchTotal} 张匹配`}
+                    </span>
+                  </div>
+                  {globalSearchError && (
+                    <div className="empty-note">{globalSearchError}</div>
+                  )}
+                  {!globalSearchLoading &&
+                    !globalSearchError &&
+                    globalSearchResults.length === 0 && (
+                      <div className="empty-note">没有匹配的卡片。</div>
+                    )}
+                  {globalSearchResults.map((card) => (
+                    <button
+                      type="button"
+                      key={card.id}
+                      className="card-search-row"
+                      onClick={() => focusSearchCard(card)}
+                    >
+                      <span className="card-search-title">
+                        {card.title || '未命名知识卡片'}
+                      </span>
+                      {card.path && (
+                        <span className="card-search-path">{card.path}</span>
+                      )}
+                      {card.summary && (
+                        <span className="card-search-summary">{card.summary}</span>
+                      )}
+                    </button>
+                  ))}
+                  {globalSearchTotal > globalSearchResults.length && (
+                    <div className="section-meta search-more-note">
+                      仅显示前 {globalSearchResults.length} 张，请输入更精确的关键词。
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {state.agents.length > 0 && (

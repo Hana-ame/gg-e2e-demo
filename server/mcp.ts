@@ -1,0 +1,471 @@
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import readline from 'node:readline';
+import { pairToSphere, sphericalDistance } from '../src/model.ts';
+import { openCanvasDb, type CanvasDb, type CardPatch, type StoredCard } from './db.ts';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const DB_PATH = process.env.TEXT_RECALL_DB || resolve(ROOT, 'data', 'text-recall.db');
+
+type JsonObject = Record<string, unknown>;
+type JsonRpcRequest = {
+  jsonrpc?: string;
+  id?: unknown;
+  method?: string;
+  params?: unknown;
+};
+
+function asObject(value: unknown): JsonObject {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as JsonObject)
+    : {};
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return Number(value);
+  return undefined;
+}
+
+function asBoolean(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  return undefined;
+}
+
+function toolError(message: string): Error {
+  return new Error(message);
+}
+
+function round4(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
+
+function formatCard(card: StoredCard): JsonObject {
+  return {
+    id: card.id,
+    title: card.title,
+    path: card.path,
+    summary: card.summary,
+    sourceHash: card.sourceHash,
+    archived: card.archived,
+    createdAt: card.createdAt,
+    updatedAt: card.updatedAt,
+    values: card.values,
+  };
+}
+
+function rankNearPair(
+  db: CanvasDb,
+  dimX: string,
+  dimY: string,
+  a: number,
+  b: number,
+  topK: number,
+): JsonObject[] {
+  const state = db.getState();
+  const dimIds = new Set(state.dimensions.map((dim) => dim.id));
+  if (!dimIds.has(dimX)) throw toolError(`Unknown dimension: ${dimX}`);
+  if (!dimIds.has(dimY)) throw toolError(`Unknown dimension: ${dimY}`);
+  if (dimX === dimY) throw toolError('dimX and dimY must be different dimensions');
+  const target = pairToSphere(a, b);
+  const scored = state.texts.map((text) => {
+    const valueX = Number.isFinite(text.values[dimX]) ? text.values[dimX] : 0;
+    const valueY = Number.isFinite(text.values[dimY]) ? text.values[dimY] : 0;
+    const distance = sphericalDistance(pairToSphere(valueX, valueY), target);
+    return { text, distance };
+  });
+  scored.sort((left, right) => left.distance - right.distance || left.text.title.localeCompare(right.text.title));
+  const safeTopK = Math.min(50, Math.max(1, Math.trunc(topK || 10)));
+  return scored.slice(0, safeTopK).map(({ text, distance }) => ({
+    id: text.id,
+    title: text.title,
+    path: text.path,
+    summary: text.summary,
+    distance_rad: round4(distance),
+    values: text.values,
+  }));
+}
+
+const TOOLS = [
+  {
+    name: 'list_anchors',
+    description: 'List all dimensions and named access anchors stored in the local knowledge-card database.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'recall_by_anchor',
+    description: 'Recall the nearest knowledge cards from a named anchor using spherical great-circle distance. Long bodies stay on disk; use the returned path to read them.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        anchor: { type: 'string', description: 'Anchor name or id' },
+        top_k: { type: 'number', description: 'Number of cards to return (1-50, default 10)' },
+      },
+      required: ['anchor'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'recall_at',
+    description: 'Recall the nearest knowledge cards from any two dimensions and a coordinate pair (a, b) on the Riemann sphere.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dimX: { type: 'string' },
+        dimY: { type: 'string' },
+        a: { type: 'number' },
+        b: { type: 'number' },
+        top_k: { type: 'number', description: '1-50, default 10' },
+      },
+      required: ['dimX', 'dimY', 'a', 'b'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'search_cards',
+    description: 'Search local knowledge cards by title, path or short summary.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        limit: { type: 'number', description: '1-500, default 50' },
+        offset: { type: 'number', default: 0 },
+        include_archived: { type: 'boolean', default: false },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_card',
+    description: 'Get one card metadata record (all dimension values, title, path, short summary) by card id or path.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        path: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'create_card',
+    description: 'Create a lightweight knowledge card in the local SQLite database. It stores a pointer (title, path, short summary, dimensions), never the long body.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        path: { type: 'string' },
+        summary: { type: 'string', description: 'At most 120 chars' },
+        values: { type: 'object', additionalProperties: { type: 'number' } },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'update_card',
+    description: 'Modify a card in the local SQLite database: title, summary, path, archived flag, or dimension values. Identify it by id or path.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        path: { type: 'string', description: 'Card selector path' },
+        title: { type: 'string' },
+        summary: { type: 'string' },
+        new_path: { type: 'string', description: 'Rename the card pointer path' },
+        archived: { type: 'boolean' },
+        values: { type: 'object', additionalProperties: { type: 'number' } },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'set_card_position',
+    description: 'Set a card position on two dimensions, equivalent to dragging the card on the canvas.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        path: { type: 'string' },
+        dimX: { type: 'string' },
+        dimY: { type: 'string' },
+        a: { type: 'number' },
+        b: { type: 'number' },
+      },
+      required: ['dimX', 'dimY', 'a', 'b'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'delete_card',
+    description: 'Delete a card permanently from the local SQLite database. Prefer archived=true on update_card for recoverable hiding.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        path: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'upsert_anchor',
+    description: 'Create or modify a named access anchor (agent view bookmark) in the local SQLite database.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        a: { type: 'number' },
+        b: { type: 'number' },
+        dimX: { type: 'string' },
+        dimY: { type: 'string' },
+      },
+      required: ['name'],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+function parseValues(value: unknown): Record<string, number> | undefined {
+  if (value === undefined) return undefined;
+  const record = asObject(value);
+  const out: Record<string, number> = {};
+  for (const [key, raw] of Object.entries(record)) {
+    const num = asNumber(raw);
+    if (num === undefined) throw toolError(`Invalid numeric value for dimension: ${key}`);
+    out[key] = num;
+  }
+  return out;
+}
+
+function selectorFrom(args: JsonObject): string {
+  const id = asString(args.id)?.trim();
+  const path = asString(args.path)?.trim();
+  if (id) return id;
+  if (path) return path;
+  throw toolError('Provide id or path');
+}
+
+function callTool(db: CanvasDb, name: string, rawArgs: unknown): JsonObject {
+  const args = asObject(rawArgs);
+  switch (name) {
+    case 'list_anchors': {
+      const state = db.getState();
+      return {
+        dimensions: state.dimensions.map((dim) => ({
+          id: dim.id,
+          name: dim.name,
+          owner: dim.owner ?? 'manual',
+        })),
+        anchors: state.agents.map((anchor) => ({
+          id: anchor.id,
+          name: anchor.name,
+          dimX: anchor.dimX,
+          dimY: anchor.dimY,
+          a: anchor.a,
+          b: anchor.b,
+        })),
+        stats: db.getStats(),
+      };
+    }
+    case 'recall_by_anchor': {
+      const anchorKey = asString(args.anchor)?.trim();
+      if (!anchorKey) throw toolError('anchor is required');
+      const state = db.getState();
+      const anchor = state.agents.find(
+        (item) => item.id === anchorKey || item.name.toLowerCase() === anchorKey.toLowerCase(),
+      );
+      if (!anchor) {
+        throw toolError(
+          `Anchor not found: ${anchorKey}. Available: ${state.agents.map((item) => item.name).join(', ') || '(none)'}`,
+        );
+      }
+      return {
+        anchor: {
+          id: anchor.id,
+          name: anchor.name,
+          dimX: anchor.dimX,
+          dimY: anchor.dimY,
+          a: anchor.a,
+          b: anchor.b,
+        },
+        items: rankNearPair(
+          db,
+          anchor.dimX,
+          anchor.dimY,
+          anchor.a,
+          anchor.b,
+          asNumber(args.top_k) ?? 10,
+        ),
+      };
+    }
+    case 'recall_at': {
+      const dimX = asString(args.dimX)?.trim() || '';
+      const dimY = asString(args.dimY)?.trim() || '';
+      const a = asNumber(args.a);
+      const b = asNumber(args.b);
+      if (!dimX || !dimY) throw toolError('dimX and dimY are required');
+      if (a === undefined || b === undefined) throw toolError('a and b must be finite numbers');
+      return { dimX, dimY, a, b, items: rankNearPair(db, dimX, dimY, a, b, asNumber(args.top_k) ?? 10) };
+    }
+    case 'search_cards': {
+      const query = asString(args.query) ?? '';
+      const result = db.searchCards({
+        query,
+        limit: asNumber(args.limit) ?? 50,
+        offset: asNumber(args.offset) ?? 0,
+        includeArchived: asBoolean(args.include_archived) === true,
+      });
+      return { total: result.total, items: result.items.map(formatCard) };
+    }
+    case 'get_card': {
+      const card = db.getCard(selectorFrom(args));
+      if (!card) throw toolError('Card not found');
+      return { card: formatCard(card) };
+    }
+    case 'create_card': {
+      const card = db.createCard({
+        title: asString(args.title),
+        path: asString(args.path),
+        summary: asString(args.summary),
+        values: parseValues(args.values),
+      });
+      return { card: formatCard(card) };
+    }
+    case 'update_card': {
+      const selector = selectorFrom(args);
+      const patch: CardPatch = {};
+      if (args.title !== undefined) patch.title = asString(args.title) ?? '';
+      if (args.summary !== undefined) patch.summary = asString(args.summary) ?? '';
+      if (args.new_path !== undefined) patch.path = asString(args.new_path) ?? '';
+      if (args.archived !== undefined) patch.archived = asBoolean(args.archived) === true;
+      if (args.values !== undefined) patch.values = parseValues(args.values);
+      const card = db.updateCard(selector, patch);
+      return { card: formatCard(card) };
+    }
+    case 'set_card_position': {
+      const selector = selectorFrom(args);
+      const dimX = asString(args.dimX)?.trim() || '';
+      const dimY = asString(args.dimY)?.trim() || '';
+      const a = asNumber(args.a);
+      const b = asNumber(args.b);
+      if (!dimX || !dimY) throw toolError('dimX and dimY are required');
+      if (a === undefined || b === undefined) throw toolError('a and b must be finite numbers');
+      const card = db.updateCard(selector, { values: { [dimX]: a, [dimY]: b } });
+      return { card: formatCard(card) };
+    }
+    case 'delete_card': {
+      const selector = selectorFrom(args);
+      const deleted = db.deleteCard(selector);
+      if (!deleted) throw toolError('Card not found');
+      return { deleted: true, selector };
+    }
+    case 'upsert_anchor': {
+      const name = asString(args.name)?.trim();
+      if (!name) throw toolError('name is required');
+      const anchor = db.upsertAnchor({
+        id: asString(args.id)?.trim() || undefined,
+        name,
+        a: asNumber(args.a) ?? Number.NaN,
+        b: asNumber(args.b) ?? Number.NaN,
+        dimX: asString(args.dimX)?.trim() || undefined,
+        dimY: asString(args.dimY)?.trim() || undefined,
+      });
+      return { anchor };
+    }
+    default:
+      throw toolError(`Unknown tool: ${name}`);
+  }
+}
+
+function send(message: JsonObject): void {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+const db = openCanvasDb(DB_PATH);
+const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+input.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let request: JsonRpcRequest;
+  try {
+    request = JSON.parse(trimmed) as JsonRpcRequest;
+  } catch {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+    return;
+  }
+  const id = request.id;
+  const method = request.method;
+  if (id === undefined || !method) return; // notification
+  const params = asObject(request.params);
+  try {
+    if (method === 'initialize') {
+      send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: asString(params.protocolVersion) || '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'text-recall-canvas', version: '1.0.0' },
+        },
+      });
+      return;
+    }
+    if (method === 'ping') {
+      send({ jsonrpc: '2.0', id, result: {} });
+      return;
+    }
+    if (method === 'tools/list') {
+      send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+      return;
+    }
+    if (method === 'tools/call') {
+      const toolName = asString(params.name) || '';
+      try {
+        const payload = callTool(db, toolName, params.arguments);
+        send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+          },
+        });
+      } catch (error) {
+        send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: error instanceof Error ? error.message : String(error),
+              },
+            ],
+          },
+        });
+      }
+      return;
+    }
+    send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+  } catch (error) {
+    send({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
+    });
+  }
+});
+
+input.on('close', () => {
+  db.close();
+});

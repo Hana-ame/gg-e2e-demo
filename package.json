@@ -7,6 +7,8 @@
     "dev": "vite --host 127.0.0.1",
     "dev:api": "tsx server/index.ts --api-only",
     "local": "tsx server/index.ts",
+    "sync:kb": "tsx scripts/sync-kb.ts",
+    "mcp": "tsx server/mcp.ts",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
