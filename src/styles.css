@@ -110,6 +110,19 @@ body.is-dragging * {
   box-shadow: 0 0 0 2px #dde5e1;
 }
 
+.leader-svg {
+  position: absolute;
+  inset: 0;
+  display: block;
+  pointer-events: none;
+  z-index: 23;
+}
+
+.leader-svg line {
+  stroke: rgba(196, 212, 204, 0.36);
+  stroke-width: 1.15;
+}
+
 .marker-label {
   position: absolute;
   left: 17px;
@@ -212,7 +225,6 @@ body.is-dragging * {
   position: absolute;
   left: 0;
   top: 15px;
-  transform: translateX(-50%);
   display: flex;
   align-items: baseline;
   gap: 7px;

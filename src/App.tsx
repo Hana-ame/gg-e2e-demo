@@ -59,7 +59,7 @@ function computeViewportMetrics(width: number, height: number): ViewportMetrics 
   const visibleW = Math.max(300, safeW - desktopInspectorInset);
   const visibleH = safeW <= 820 ? Math.max(240, safeH - Math.min(safeH * 0.46, 420) - 20) : safeH;
   const cx = visibleW / 2;
-  const cy = visibleH / 2;
+  const cy = visibleH / 2 + 16;
   const baseScale = Math.min(BASE_FOCAL_SCALE, Math.min(visibleW, visibleH) * 0.4);
   return { width: safeW, height: safeH, cx, cy, baseScale };
 }
@@ -124,6 +124,135 @@ function EditableNumber({
       }}
     />
   );
+}
+
+/* ---------- collision-free label placement on the map ---------- */
+
+type LabelOffset = { dx: number; dy: number };
+type LabelBox = { x: number; y: number; w: number; h: number };
+type LabelItem = {
+  key: string;
+  kind: 'text' | 'anchor';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+};
+
+const CJK_CHAR = /[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
+
+function estimateLineWidth(text: string, fontSize: number): number {
+  let width = 0;
+  for (const ch of text) {
+    if (CJK_CHAR.test(ch)) width += fontSize;
+    else if (ch === ' ') width += fontSize * 0.32;
+    else width += fontSize * 0.58;
+  }
+  return width;
+}
+
+function estimateTextLabelWidth(text: TextItem, point: TextMapPoint, dimX: Dimension, dimY: Dimension): number {
+  const titleWidth = estimateLineWidth(text.title || '未命名文本', 17);
+  const meta = `${dimX.name} ${formatValue(point.a)} · ${dimY.name} ${formatValue(point.b)}${point.atInfinity ? ' · ∞' : ''}`;
+  const metaWidth = estimateLineWidth(meta, 13.5);
+  return Math.min(310, Math.max(156, Math.max(titleWidth, metaWidth) + 26));
+}
+
+function estimateAnchorLabelWidth(agent: AgentAnchor, dimX: Dimension, dimY: Dimension): number {
+  const nameWidth = estimateLineWidth(agent.name, 15);
+  const pairWidth = estimateLineWidth(`${dimX.name} × ${dimY.name}`, 12.5);
+  return Math.min(286, Math.max(156, nameWidth + pairWidth + 36));
+}
+
+function clampNum(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function computeLabelPlacements(items: LabelItem[], metrics: ViewportMetrics): Map<string, LabelOffset> {
+  const result = new Map<string, LabelOffset>();
+  const placed: LabelBox[] = [];
+  const pointBoxes = items.map((item) => ({
+    key: item.key,
+    x: item.x - 11,
+    y: item.y - 11,
+    w: 22,
+    h: 22,
+  }));
+  const safeRight = metrics.cx * 2 - 10;
+  const safeTop = 82;
+  const safeBottom = metrics.height - 14;
+
+  const ordered = [...items].sort((a, b) => a.y - b.y || a.x - b.x);
+  for (const item of ordered) {
+    const w = item.w;
+    const h = item.h;
+    const candidates: LabelOffset[] =
+      item.kind === 'text'
+        ? [
+            { dx: 17, dy: -30 },
+            { dx: 17, dy: 14 },
+            { dx: -17 - w, dy: -30 },
+            { dx: -17 - w, dy: 14 },
+            { dx: -w / 2, dy: -h - 20 },
+            { dx: -w / 2, dy: 20 },
+            { dx: 54, dy: -h / 2 },
+            { dx: -54 - w, dy: -h / 2 },
+            { dx: -w / 2, dy: -h - 46 },
+            { dx: -w / 2, dy: 46 },
+          ]
+        : [
+            { dx: 18, dy: -h / 2 },
+            { dx: -18 - w, dy: -h / 2 },
+            { dx: -w / 2, dy: 18 },
+            { dx: -w / 2, dy: -h - 18 },
+            { dx: 44, dy: -h - 8 },
+            { dx: -44 - w, dy: -h - 8 },
+            { dx: 44, dy: 8 },
+            { dx: -44 - w, dy: 8 },
+          ];
+
+    let best = candidates[0];
+    let bestCost = Number.POSITIVE_INFINITY;
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = candidates[index];
+      const rect: LabelBox = {
+        x: item.x + candidate.dx,
+        y: item.y + candidate.dy,
+        w,
+        h,
+      };
+      let cost = index * 12;
+      if (rect.x < 8) cost += 5000 + (8 - rect.x) * 30;
+      if (rect.x + rect.w > safeRight) cost += 5000 + (rect.x + rect.w - safeRight) * 30;
+      if (rect.y < safeTop) cost += 5000 + (safeTop - rect.y) * 30;
+      if (rect.y + rect.h > safeBottom) cost += 5000 + (rect.y + rect.h - safeBottom) * 30;
+
+      for (const other of placed) {
+        const overlapX = Math.min(rect.x + rect.w, other.x + other.w) - Math.max(rect.x, other.x);
+        const overlapY = Math.min(rect.y + rect.h, other.y + other.h) - Math.max(rect.y, other.y);
+        if (overlapX > 0 && overlapY > 0) {
+          cost += 20000 + overlapX * overlapY * 5;
+        }
+      }
+      for (const pointBox of pointBoxes) {
+        if (pointBox.key === item.key) continue;
+        const overlapX = Math.min(rect.x + rect.w, pointBox.x + pointBox.w) - Math.max(rect.x, pointBox.x);
+        const overlapY = Math.min(rect.y + rect.h, pointBox.y + pointBox.h) - Math.max(rect.y, pointBox.y);
+        if (overlapX > 0 && overlapY > 0) {
+          cost += 1200 + overlapX * overlapY * 18;
+        }
+      }
+
+      if (cost < bestCost) {
+        bestCost = cost;
+        best = candidate;
+      }
+    }
+
+    result.set(item.key, best);
+    placed.push({ x: item.x + best.dx, y: item.y + best.dy, w, h });
+  }
+  return result;
 }
 
 /* ---------- Real-time projected grid on the Riemann sphere ---------- */
@@ -372,7 +501,7 @@ function TextMarkerView({
   dimY,
   selected,
   highlighted,
-  metrics,
+  placement,
   onPointerDown,
   onHover,
 }: {
@@ -382,14 +511,13 @@ function TextMarkerView({
   dimY: Dimension;
   selected: boolean;
   highlighted: boolean;
-  metrics: ViewportMetrics;
+  placement: LabelOffset;
   onPointerDown: (event: ReactPointerEvent<HTMLDivElement>, text: TextItem) => void;
   onHover: (textId: string | null) => void;
 }) {
   if (!point.visible) return null;
 
   const color = markerColorForText(text.id);
-  const labelPos: 'right' | 'left' = point.x > metrics.width - 330 ? 'left' : 'right';
 
   return (
     <div
@@ -403,7 +531,7 @@ function TextMarkerView({
       onPointerLeave={() => onHover(null)}
     >
       <span className="marker-dot" style={{ background: color }} />
-      <div className={`marker-label pos-${labelPos}`}>
+      <div className="marker-label" style={{ left: placement.dx, top: placement.dy }}>
         <div className="marker-title">{text.title || '未命名文本'}</div>
         <div className="marker-meta">
           {dimX.name} {formatValue(point.a)} · {dimY.name} {formatValue(point.b)}
@@ -422,6 +550,7 @@ function AnchorPinView({
   screenY,
   visible,
   selected,
+  placement,
   onPointerDown,
 }: {
   agent: AgentAnchor;
@@ -431,6 +560,7 @@ function AnchorPinView({
   screenY: number;
   visible: boolean;
   selected: boolean;
+  placement: LabelOffset;
   onPointerDown: (event: ReactPointerEvent<HTMLDivElement>, agent: AgentAnchor) => void;
 }) {
   if (!visible) return null;
@@ -446,7 +576,7 @@ function AnchorPinView({
     >
       <span className="anchor-hit" />
       <span className="anchor-orb" aria-hidden="true" />
-      <div className="anchor-label">
+      <div className="anchor-label" style={{ left: placement.dx, top: placement.dy }}>
         <span className="anchor-name">{agent.name}</span>
         <span className="anchor-pair">
           {dimX.name} × {dimY.name}
@@ -524,6 +654,75 @@ export default function App() {
       })),
     [state.agents, camera, metrics],
   );
+
+  const labelLayout = useMemo(() => {
+    const items: LabelItem[] = [];
+    for (const { text, point } of projectedTexts) {
+      if (!point.visible) continue;
+      items.push({
+        key: `text:${text.id}`,
+        kind: 'text',
+        x: point.x,
+        y: point.y,
+        w: estimateTextLabelWidth(text, point, axisDimX, axisDimY),
+        h: 62,
+      });
+    }
+    for (const { agent, proj } of projectedAgents) {
+      if (!proj.visible) continue;
+      const dimX =
+        state.dimensions.find((dim) => dim.id === agent.dimX) ??
+        state.dimensions[0];
+      const dimY =
+        state.dimensions.find((dim) => dim.id === agent.dimY) ??
+        state.dimensions[1];
+      items.push({
+        key: `anchor:${agent.id}`,
+        kind: 'anchor',
+        x: proj.x,
+        y: proj.y,
+        w: estimateAnchorLabelWidth(agent, dimX, dimY),
+        h: 32,
+      });
+    }
+    return computeLabelPlacements(items, metrics);
+  }, [projectedTexts, projectedAgents, state.dimensions, axisDimX, axisDimY, metrics]);
+
+  const leaderLines = useMemo(() => {
+    const lines: { key: string; x1: number; y1: number; x2: number; y2: number }[] = [];
+    const addLine = (key: string, px: number, py: number, width: number, height: number) => {
+      const placement = labelLayout.get(key);
+      if (!placement) return;
+      const rectX = px + placement.dx;
+      const rectY = py + placement.dy;
+      const nx = clampNum(px, rectX, rectX + width);
+      const ny = clampNum(py, rectY, rectY + height);
+      if (Math.hypot(px - nx, py - ny) > 19) {
+        lines.push({ key, x1: px, y1: py, x2: nx, y2: ny });
+      }
+    };
+    for (const { text, point } of projectedTexts) {
+      if (!point.visible) continue;
+      addLine(
+        `text:${text.id}`,
+        point.x,
+        point.y,
+        estimateTextLabelWidth(text, point, axisDimX, axisDimY),
+        62,
+      );
+    }
+    for (const { agent, proj } of projectedAgents) {
+      if (!proj.visible) continue;
+      const dimX =
+        state.dimensions.find((dim) => dim.id === agent.dimX) ??
+        state.dimensions[0];
+      const dimY =
+        state.dimensions.find((dim) => dim.id === agent.dimY) ??
+        state.dimensions[1];
+      addLine(`anchor:${agent.id}`, proj.x, proj.y, estimateAnchorLabelWidth(agent, dimX, dimY), 32);
+    }
+    return lines;
+  }, [projectedTexts, projectedAgents, state.dimensions, axisDimX, axisDimY, labelLayout]);
 
   const stopDragListeners = (move: (event: PointerEvent) => void, up: () => void) => {
     const cleanup = () => {
@@ -827,6 +1026,24 @@ export default function App() {
       >
         <MapChart camera={camera} metrics={metrics} dimX={axisDimX} dimY={axisDimY} />
 
+        <svg
+          className="leader-svg"
+          width={metrics.width}
+          height={metrics.height}
+          viewBox={`0 0 ${metrics.width} ${metrics.height}`}
+          aria-hidden="true"
+        >
+          {leaderLines.map((line) => (
+            <line
+              key={`leader-${line.key}`}
+              x1={line.x1.toFixed(1)}
+              y1={line.y1.toFixed(1)}
+              x2={line.x2.toFixed(1)}
+              y2={line.y2.toFixed(1)}
+            />
+          ))}
+        </svg>
+
         {projectedTexts.map(({ text, point }) => (
           <TextMarkerView
             key={text.id}
@@ -836,7 +1053,7 @@ export default function App() {
             dimY={axisDimY}
             selected={selection?.kind === 'text' && selection.id === text.id}
             highlighted={highlightTextId === text.id}
-            metrics={metrics}
+            placement={labelLayout.get(`text:${text.id}`) ?? { dx: 17, dy: -30 }}
             onPointerDown={startDragText}
             onHover={setHoverTextId}
           />
@@ -858,6 +1075,7 @@ export default function App() {
             screenY={proj.y}
             visible={proj.visible}
             selected={selection?.kind === 'agent' && selection.id === agent.id}
+            placement={labelLayout.get(`anchor:${agent.id}`) ?? { dx: 18, dy: -16 }}
             onPointerDown={startDragAnchor}
           />
         ))}
