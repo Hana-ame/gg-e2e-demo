@@ -796,7 +796,6 @@ function TextMarkerView({
   highlighted,
   placement,
   onPointerDown,
-  onHover,
 }: {
   text: TextItem;
   point: MarkerPointView;
@@ -806,7 +805,6 @@ function TextMarkerView({
   highlighted: boolean;
   placement: LabelOffset | null;
   onPointerDown: (event: ReactPointerEvent<HTMLDivElement>, text: TextItem) => void;
-  onHover: (textId: string | null) => void;
 }) {
   if (!point.visible) return null;
 
@@ -820,8 +818,7 @@ function TextMarkerView({
       data-text-id={text.id}
       style={{ left: point.x, top: point.y, zIndex: selected ? 44 : highlighted ? 38 : 24 }}
       onPointerDown={(event) => onPointerDown(event, text)}
-      onPointerEnter={() => onHover(text.id)}
-      onPointerLeave={() => onHover(null)}
+      title={text.title || '未命名卡片'}
     >
       <span className="marker-dot" style={{ background: color }} />
       {placement && (
@@ -846,7 +843,6 @@ function ClusterMarkerView({
   selectedTitle,
   placement,
   onSelect,
-  onHover,
 }: {
   ids: string[];
   x: number;
@@ -856,7 +852,6 @@ function ClusterMarkerView({
   selectedTitle: string | null;
   placement: LabelOffset | null;
   onSelect: () => void;
-  onHover: (textId: string | null) => void;
 }) {
   const copy = clusterLabelCopy(ids.length, atInfinity, selectedTitle);
   const countLabel = ids.length > 999 ? '999+' : String(ids.length);
@@ -872,8 +867,6 @@ function ClusterMarkerView({
         event.stopPropagation();
         onSelect();
       }}
-      onPointerEnter={() => onHover(ids[0])}
-      onPointerLeave={() => onHover(null)}
       role="button"
       title={copy.title}
       aria-label={`${copy.title}，${copy.meta}`}
@@ -1963,7 +1956,6 @@ export default function App() {
                 highlighted={highlightTextId === text.id}
                 placement={labelLayout.placements.get(`text:${text.id}`) ?? null}
                 onPointerDown={startDragText}
-                onHover={setHoverTextId}
               />
             );
           }
@@ -1988,7 +1980,6 @@ export default function App() {
               }
               placement={labelLayout.placements.get(cluster.key) ?? null}
               onSelect={() => selectCluster(cluster.ids)}
-              onHover={setHoverTextId}
             />
           );
         })}
