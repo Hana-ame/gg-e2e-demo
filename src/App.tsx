@@ -520,7 +520,11 @@ function MapChart({
         const nearBottom = item.y > metrics.height - 74;
         const centered = nearTop || nearBottom;
         const labelX = centered ? item.x : item.x + 10;
-        const labelY = nearTop ? item.y + 46 : nearBottom ? item.y - 14 : item.y - 8;
+        const labelY = nearTop
+          ? Math.max(item.y + 46, 96)
+          : nearBottom
+            ? item.y - 14
+            : item.y - 8;
         return (
           <text
             key={item.key}
