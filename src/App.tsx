@@ -427,7 +427,7 @@ function MapChart({
   }, [camera, metrics, dimX.name, dimY.name]);
 
   const inScreen = (x: number, y: number) =>
-    x >= 16 && x <= metrics.width - 16 && y >= 16 && y <= metrics.height - 16;
+    x >= 10 && x <= metrics.width - 10 && y >= 10 && y <= metrics.height - 10;
 
   return (
     <svg
