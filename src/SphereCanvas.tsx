@@ -62,7 +62,6 @@ const FINE_FULL_DIRECT_LIMIT = 3000;
 const PIXEL_CELL_SIZE = 3;
 const CLICK_RADIUS_PX = 14;
 const ANCHOR_HIT_RADIUS_PX = 18;
-const MAX_SETTLED_LABELS = 36;
 const SLOW_ROTATION_SECONDS = 72;
 const WHEEL_SETTLE_MS = 160;
 const HOVER_THROTTLE_MS = 64;
@@ -631,8 +630,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
 
     // 2. Project & Draw Knowledge Card Pixel Point Cloud (LOD)
     const { screenX, screenY, visFlags, colorIdx, isIndex } = buf;
-    const labelCandidates: { idx: number; x: number; y: number; priority: number }[] = [];
-
     if (!useFineLod) {
       // Coarse LOD: project only stratified sample (<= 2,600 points), < 0.8ms!
       const coarse = buf.coarseIndices;
@@ -720,13 +717,6 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
           ctx.fill();
           ctx.globalAlpha = 0.95;
           ctx.fillRect(x - 2.4, y - 2.4, 4.8, 4.8);
-        }
-
-        // Collect sparse label candidates (prefer isolated index cards & cards near center)
-        if (labelCandidates.length < 320 && (isIdxCard || cnt === 1)) {
-          const distCenter = Math.hypot(x - metrics.cx, y - metrics.cy);
-          const priority = (isIdxCard ? 100 : 300) + distCenter * 0.25;
-          labelCandidates.push({ idx, x, y, priority });
         }
       }
       ctx.globalAlpha = 1;
@@ -840,20 +830,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
       }
     }
 
-    // 4. Draw Settled Detail Labels (Collision-Free, Zero DOM!)
-    if (useFineLod && labelCandidates.length > 0) {
-      labelCandidates.sort((a, b) => a.priority - b.priority);
-      let placed = 0;
-      for (let i = 0; i < labelCandidates.length && placed < MAX_SETTLED_LABELS; i += 1) {
-        const cand = labelCandidates[i];
-        if (seenSpecial.has(cand.idx)) continue;
-        const before = drawnLabelBoxes.length;
-        drawCardLabelPill(cand.idx, cand.x, cand.y, false, false);
-        if (drawnLabelBoxes.length > before) placed += 1;
-      }
-    }
-
-    // 5. Draw Access Anchors (Agent Pins)
+    // 4. Draw Access Anchors (Agent Pins)
     const dragState = dragRef.current;
     for (let i = 0; i < agents.length; i += 1) {
       const agent = agents[i];
