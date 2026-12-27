@@ -65,29 +65,29 @@ export const MIN_ZOOM = 0.35;
 export const MAX_ZOOM = 2.6;
 
 export const DIMENSION_COLORS = [
-  '#67e8f9',
-  '#fbbf24',
-  '#f472b6',
-  '#a78bfa',
-  '#4ade80',
-  '#fb923c',
-  '#2dd4bf',
-  '#e879f9',
-  '#f87171',
-  '#93c5fd',
+  '#9db3ac',
+  '#b3a78f',
+  '#9c9aad',
+  '#9ba99d',
+  '#b09a9a',
+  '#899ca4',
+  '#a5ad96',
+  '#a996a6',
+  '#94a3b8',
+  '#a8a29e',
 ];
 
 const TEXT_MARKER_COLORS = [
-  '#7dd3fc',
-  '#fcd34d',
-  '#f9a8d4',
-  '#c4b5fd',
-  '#86efac',
-  '#fdba74',
-  '#5eead4',
-  '#f0abfc',
-  '#fca5a5',
-  '#93c5fd',
+  '#c4d0ca',
+  '#cbbfa6',
+  '#b9b4c8',
+  '#b7c4b5',
+  '#c8b1b1',
+  '#aabcc4',
+  '#c0c6ad',
+  '#c0b0c0',
+  '#b6c0cd',
+  '#c4beba',
 ];
 
 export function nextId(prefix: string): string {

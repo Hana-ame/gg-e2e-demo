@@ -164,230 +164,177 @@ const MAP_CONTOURS = [
 ];
 
 function MapChart({ dimX, dimY }: { dimX: Dimension; dimY: Dimension }) {
+  const axisTicksX = [-700, -600, -500, -400, -300, -200, -100, 100, 200, 300, 400, 500, 600, 700];
+  const axisTicksY = [-600, -500, -400, -300, -200, -100, 100, 200, 300, 400, 500, 600];
   return (
     <svg
       className="map-svg"
-      viewBox="-650 -500 1300 1000"
-      width={1300}
-      height={1000}
-      style={{ left: -650, top: -500 }}
+      viewBox="-820 -700 1640 1400"
+      width={1640}
+      height={1400}
+      style={{ left: -820, top: -700 }}
       aria-label="2D 投影地图"
     >
-      <defs>
-        <linearGradient id="map-sheet" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#103b36" stopOpacity="0.9" />
-          <stop offset="48%" stopColor="#0a2a2b" stopOpacity="0.84" />
-          <stop offset="100%" stopColor="#071c25" stopOpacity="0.9" />
-        </linearGradient>
-        <radialGradient id="map-sheet-glow" cx="50%" cy="47%" r="66%">
-          <stop offset="0%" stopColor="#2b6e60" stopOpacity="0.36" />
-          <stop offset="52%" stopColor="#103a39" stopOpacity="0.16" />
-          <stop offset="100%" stopColor="#041417" stopOpacity="0" />
-        </radialGradient>
-        <pattern id="map-grid-fine" width="25" height="25" patternUnits="userSpaceOnUse">
-          <path
-            d="M 25 0 L 0 0 0 25"
-            fill="none"
-            stroke="rgba(148, 224, 208, 0.07)"
-            strokeWidth="1"
-          />
-        </pattern>
-        <pattern id="map-grid-major" width="100" height="100" patternUnits="userSpaceOnUse">
-          <path
-            d="M 100 0 L 0 0 0 100"
-            fill="none"
-            stroke="rgba(157, 231, 215, 0.14)"
-            strokeWidth="1"
-          />
-        </pattern>
-        <clipPath id="map-sheet-clip">
-          <rect x={-580} y={-430} width={1160} height={860} rx={26} />
-        </clipPath>
-      </defs>
+      {MAP_CONTOURS.map((contour, contourIndex) =>
+        Array.from({ length: contour.layers }, (_, layerIndex) => {
+          const scale = 1 - layerIndex * 0.2;
+          const d = contourPath(
+            contour.cx,
+            contour.cy,
+            contour.rx * scale,
+            contour.ry * scale,
+            contour.phase + layerIndex * 0.3,
+          );
+          const opacity = 0.13 - layerIndex * 0.025;
+          return (
+            <path
+              key={`${contourIndex}-${layerIndex}`}
+              d={d}
+              fill="none"
+              stroke={`rgba(190, 203, 197, ${opacity})`}
+              strokeWidth={layerIndex === 0 ? 1.05 : 0.8}
+            />
+          );
+        }),
+      )}
 
-      <rect
-        x={-580}
-        y={-430}
-        width={1160}
-        height={860}
-        rx={26}
-        fill="url(#map-sheet)"
-        stroke="rgba(139, 226, 210, 0.3)"
-        strokeWidth="1.2"
-      />
-      <rect
-        x={-580}
-        y={-430}
-        width={1160}
-        height={860}
-        rx={26}
-        fill="url(#map-sheet-glow)"
-      />
-
-      <g clipPath="url(#map-sheet-clip)">
-        <rect x={-580} y={-430} width={1160} height={860} fill="url(#map-grid-fine)" />
-        <rect x={-580} y={-430} width={1160} height={860} fill="url(#map-grid-major)" />
-
-        {MAP_CONTOURS.map((contour, contourIndex) =>
-          Array.from({ length: contour.layers }, (_, layerIndex) => {
-            const scale = 1 - layerIndex * 0.2;
-            const d = contourPath(
-              contour.cx,
-              contour.cy,
-              contour.rx * scale,
-              contour.ry * scale,
-              contour.phase + layerIndex * 0.3,
-            );
-            const opacity = 0.17 - layerIndex * 0.03;
-            return (
-              <path
-                key={`${contourIndex}-${layerIndex}`}
-                d={d}
-                fill={
-                  contourIndex === 0 && layerIndex === 0
-                    ? 'rgba(75, 151, 132, 0.055)'
-                    : 'none'
-                }
-                stroke={`rgba(118, 197, 178, ${opacity})`}
-                strokeWidth={layerIndex === 0 ? 1.1 : 0.8}
-              />
-            );
-          }),
-        )}
-
+      {axisTicksX.map((x) => (
         <line
-          x1={-580}
-          y1={0}
-          x2={580}
-          y2={0}
-          stroke="rgba(188, 240, 230, 0.23)"
+          key={`tx-${x}`}
+          x1={x}
+          y1={-3.5}
+          x2={x}
+          y2={3.5}
+          stroke="rgba(202, 214, 208, 0.22)"
           strokeWidth="1"
-          strokeDasharray="4 7"
         />
+      ))}
+      {axisTicksY.map((y) => (
+        <line
+          key={`ty-${y}`}
+          x1={-3.5}
+          y1={y}
+          x2={3.5}
+          y2={y}
+          stroke="rgba(202, 214, 208, 0.22)"
+          strokeWidth="1"
+        />
+      ))}
+
+      <line
+        x1={-780}
+        y1={0}
+        x2={780}
+        y2={0}
+        stroke="rgba(202, 214, 208, 0.18)"
+        strokeWidth="1"
+        strokeDasharray="3 8"
+      />
+      <line
+        x1={0}
+        y1={-620}
+        x2={0}
+        y2={620}
+        stroke="rgba(202, 214, 208, 0.18)"
+        strokeWidth="1"
+        strokeDasharray="3 8"
+      />
+
+      <path d="M 780 0 l -10 -5 v 10 z" fill="rgba(202, 214, 208, 0.5)" />
+      <path d="M 0 -620 l -5 10 h 10 z" fill="rgba(202, 214, 208, 0.5)" />
+
+      <g transform="translate(0 -410)">
         <line
           x1={0}
-          y1={-430}
+          y1={0}
           x2={0}
-          y2={430}
-          stroke="rgba(188, 240, 230, 0.23)"
+          y2={-26}
+          stroke="rgba(202, 214, 208, 0.26)"
           strokeWidth="1"
-          strokeDasharray="4 7"
         />
-
-        <path d="M 580 0 l -9 -4.5 v 9 z" fill={dimX.color} opacity="0.8" />
-        <path d="M 0 -430 l -4.5 9 h 9 z" fill={dimY.color} opacity="0.8" />
-
-        <g transform="translate(0 -430)">
-          <line
-            x1={0}
-            y1={0}
-            x2={0}
-            y2={20}
-            stroke="rgba(203, 246, 237, 0.36)"
-            strokeWidth="1"
-          />
-          <text
-            x={0}
-            y={15}
-            textAnchor="middle"
-            fontSize="11"
-            fontWeight="650"
-            fill="rgba(208, 246, 238, 0.7)"
-            style={{ pointerEvents: 'none', userSelect: 'none' }}
-          >
-            ∞
-          </text>
-        </g>
-
-        <g className="map-origin-mark">
-          <line
-            x1={-8}
-            y1={0}
-            x2={8}
-            y2={0}
-            stroke="rgba(220, 251, 245, 0.5)"
-            strokeWidth="1"
-          />
-          <line
-            x1={0}
-            y1={-8}
-            x2={0}
-            y2={8}
-            stroke="rgba(220, 251, 245, 0.5)"
-            strokeWidth="1"
-          />
-          <circle cx={0} cy={0} r={2.2} fill="rgba(232, 255, 250, 0.82)" />
-          <text
-            x={12}
-            y={18}
-            fontSize="9.5"
-            fill="rgba(198, 232, 224, 0.52)"
-            style={{ pointerEvents: 'none', userSelect: 'none' }}
-          >
-            原点 · 大值汇聚
-          </text>
-        </g>
-
         <text
-          x={562}
-          y={-12}
-          textAnchor="end"
-          fontSize="12"
-          fontWeight="650"
-          fill={dimX.color}
-          style={{ pointerEvents: 'none', userSelect: 'none' }}
-        >
-          {dimX.name} +
-        </text>
-        <text
-          x={-562}
-          y={-12}
-          textAnchor="start"
+          x={8}
+          y={4}
           fontSize="11"
-          fill="rgba(176, 216, 207, 0.46)"
+          fontWeight="600"
+          fill="rgba(202, 214, 208, 0.52)"
           style={{ pointerEvents: 'none', userSelect: 'none' }}
         >
-          {dimX.name} −
-        </text>
-        <text
-          x={-562}
-          y={-408}
-          fontSize="12"
-          fontWeight="650"
-          fill={dimY.color}
-          style={{ pointerEvents: 'none', userSelect: 'none' }}
-        >
-          {dimY.name} +
-        </text>
-        <text
-          x={-562}
-          y={421}
-          fontSize="11"
-          fill="rgba(176, 216, 207, 0.46)"
-          style={{ pointerEvents: 'none', userSelect: 'none' }}
-        >
-          {dimY.name} −
-        </text>
-
-        <text
-          x={558}
-          y={412}
-          textAnchor="end"
-          fontSize="9.5"
-          fill="rgba(160, 205, 195, 0.42)"
-          style={{ pointerEvents: 'none', userSelect: 'none' }}
-        >
-          {dimX.name} × {dimY.name} · 2D 投影
+          ∞
         </text>
       </g>
 
-      <path
-        d="M -562 -412 h 16 M -562 -412 v -16 M 562 412 h -16 M 562 412 v 16"
-        fill="none"
-        stroke="rgba(164, 235, 222, 0.34)"
-        strokeWidth="1.2"
-        strokeLinecap="round"
-      />
+      <g className="map-origin-mark">
+        <line
+          x1={-8}
+          y1={0}
+          x2={8}
+          y2={0}
+          stroke="rgba(214, 226, 220, 0.5)"
+          strokeWidth="1"
+        />
+        <line
+          x1={0}
+          y1={-8}
+          x2={0}
+          y2={8}
+          stroke="rgba(214, 226, 220, 0.5)"
+          strokeWidth="1"
+        />
+        <circle cx={0} cy={0} r={2.2} fill="rgba(220, 231, 225, 0.78)" />
+        <text
+          x={12}
+          y={18}
+          fontSize="9.5"
+          fill="rgba(190, 204, 197, 0.52)"
+          style={{ pointerEvents: 'none', userSelect: 'none' }}
+        >
+          原点 · 大值汇聚
+        </text>
+      </g>
+
+      <text
+        x={764}
+        y={-14}
+        textAnchor="end"
+        fontSize="12"
+        fontWeight="600"
+        fill="rgba(226, 234, 230, 0.86)"
+        style={{ pointerEvents: 'none', userSelect: 'none' }}
+      >
+        X · {dimX.name} +
+      </text>
+      <text
+        x={-764}
+        y={-14}
+        textAnchor="start"
+        fontSize="11"
+        fill="rgba(187, 201, 194, 0.46)"
+        style={{ pointerEvents: 'none', userSelect: 'none' }}
+      >
+        X · {dimX.name} −
+      </text>
+      <text
+        x={-540}
+        y={-420}
+        textAnchor="start"
+        fontSize="12"
+        fontWeight="600"
+        fill="rgba(226, 234, 230, 0.86)"
+        style={{ pointerEvents: 'none', userSelect: 'none' }}
+      >
+        Y · {dimY.name} +
+      </text>
+      <text
+        x={-540}
+        y={430}
+        textAnchor="start"
+        fontSize="11"
+        fill="rgba(187, 201, 194, 0.46)"
+        style={{ pointerEvents: 'none', userSelect: 'none' }}
+      >
+        Y · {dimY.name} −
+      </text>
     </svg>
   );
 }
@@ -876,35 +823,10 @@ export default function App() {
             <p>2D 投影地图 · 所有文本标记在同一张坐标图上</p>
           </div>
         </div>
-        <div className="toolbar">
-          <button type="button" className="btn primary" onClick={addText}>
-            <Plus size={15} /> 文本节点
-          </button>
-          <button type="button" className="btn" onClick={addAnchor}>
-            <MapPin size={15} /> 访问锚点
-          </button>
-          <button type="button" className="btn" onClick={() => setDimsOpen(true)}>
-            <Layers size={15} /> 维度
-          </button>
-          <button
-            type="button"
-            className="btn icon-only"
-            onClick={resetView}
-            title="重置视图"
-            aria-label="重置视图"
-          >
-            <Maximize2 size={15} />
-          </button>
-        </div>
-      </header>
-
-      <div className="map-legend" data-panel>
-        <div className="map-legend-top">
-          <div className="legend-title">2D 映射坐标</div>
-          <div className="axis-selects">
+        <div className="topbar-right">
+          <div className="axis-picker" data-interactive>
             <label className="axis-select">
-              <i style={{ background: axisDimX.color }} />
-              <span>X</span>
+              <span className="axis-key">X</span>
               <select
                 value={state.view.dimX}
                 onChange={(event) => changeViewDim('dimX', event.target.value)}
@@ -917,10 +839,8 @@ export default function App() {
                 ))}
               </select>
             </label>
-            <span className="axis-times">×</span>
             <label className="axis-select">
-              <i style={{ background: axisDimY.color }} />
-              <span>Y</span>
+              <span className="axis-key">Y</span>
               <select
                 value={state.view.dimY}
                 onChange={(event) => changeViewDim('dimY', event.target.value)}
@@ -934,7 +854,31 @@ export default function App() {
               </select>
             </label>
           </div>
+          <div className="toolbar">
+            <button type="button" className="btn primary" onClick={addText}>
+              <Plus size={15} /> 文本节点
+            </button>
+            <button type="button" className="btn" onClick={addAnchor}>
+              <MapPin size={15} /> 访问锚点
+            </button>
+            <button type="button" className="btn" onClick={() => setDimsOpen(true)}>
+              <Layers size={15} /> 维度
+            </button>
+            <button
+              type="button"
+              className="btn icon-only"
+              onClick={resetView}
+              title="重置视图"
+              aria-label="重置视图"
+            >
+              <Maximize2 size={15} />
+            </button>
+          </div>
         </div>
+      </header>
+
+      <div className="map-legend" data-panel>
+        <div className="legend-title">2D 投影规则</div>
         <div className="legend-formula">ρ = R / (1 + √(a² + b²)) · θ = atan2(b, a)</div>
         <div className="legend-note">
           (0, 0) → ∞ 边界 · ±大数 → 原点附近 · 每次只映射这两个坐标，其余维度只显示数值
