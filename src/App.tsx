@@ -291,14 +291,14 @@ function computeLabelPlacements(items: LabelItem[], metrics: ViewportMetrics): M
           ]
         : item.kind === 'cluster'
           ? [
-              { dx: 20, dy: -h / 2 },
-              { dx: -20 - w, dy: -h / 2 },
-              { dx: -w / 2, dy: 20 },
-              { dx: -w / 2, dy: -h - 20 },
-              { dx: 52, dy: -h - 8 },
-              { dx: -52 - w, dy: -h - 8 },
-              { dx: 52, dy: 8 },
-              { dx: -52 - w, dy: 8 },
+              { dx: 22, dy: -h / 2 },
+              { dx: -22 - w, dy: -h / 2 },
+              { dx: -w / 2, dy: 22 },
+              { dx: -w / 2, dy: -h - 22 },
+              { dx: 56, dy: -h - 8 },
+              { dx: -56 - w, dy: -h - 8 },
+              { dx: 56, dy: 8 },
+              { dx: -56 - w, dy: 8 },
             ]
           : [
               { dx: 17, dy: -30 },
