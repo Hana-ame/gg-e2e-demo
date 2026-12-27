@@ -13,6 +13,7 @@ import {
   Maximize2,
   Plus,
   RotateCcw,
+  RotateCw,
   Trash2,
   X,
 } from 'lucide-react';
@@ -40,6 +41,7 @@ import {
   projectSphereToScreen,
   projectText,
   rotateCameraByDrag,
+  rotateCameraByScreenRotation,
   roundValue,
   saveState,
   STORAGE_KEY,
@@ -150,6 +152,9 @@ const MAX_MAP_LABELS = 240;
 const MAP_MARKER_MARGIN = 48;
 const LABEL_INDEX_CELL = 88;
 const MAX_CLUSTER_LIST_ROWS = 60;
+const SLOW_ROTATION_SECONDS = 72;
+const ROTATION_FRAME_MS = 1000 / 30;
+type RotationDirection = 'cw' | 'ccw';
 
 const CJK_CHAR = /[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
 
@@ -822,6 +827,7 @@ export default function App() {
   const [clusterListLimit, setClusterListLimit] = useState(MAX_CLUSTER_LIST_ROWS);
   const [recallLimit, setRecallLimit] = useState(50);
   const [camera, setCamera] = useState<Camera>(() => createInitialCamera());
+  const [rotationDirection, setRotationDirection] = useState<RotationDirection | null>(null);
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1440,
     height: typeof window !== 'undefined' ? window.innerHeight : 900,
@@ -848,6 +854,25 @@ export default function App() {
       window.removeEventListener('beforeunload', flush);
     };
   }, []);
+
+  useEffect(() => {
+    if (!rotationDirection) return;
+    let frameId = 0;
+    let lastTime = performance.now();
+    const radiansPerSecond = (Math.PI * 2) / SLOW_ROTATION_SECONDS;
+    const tick = (now: number) => {
+      frameId = requestAnimationFrame(tick);
+      const elapsed = now - lastTime;
+      if (elapsed < ROTATION_FRAME_MS) return;
+      lastTime = now;
+      const deltaSeconds = Math.min(0.1, Math.max(0, elapsed / 1000));
+      const angle =
+        radiansPerSecond * deltaSeconds * (rotationDirection === 'cw' ? 1 : -1);
+      setCamera((current) => rotateCameraByScreenRotation(current, angle));
+    };
+    frameId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frameId);
+  }, [rotationDirection]);
 
   useEffect(() => {
     if (selection) setSelectedClusterIds(null);
@@ -1134,7 +1159,10 @@ export default function App() {
 
     stopDragListeners(
       (moveEvent) => {
-        if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > 3) moved = true;
+        if (!moved && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > 3) {
+          moved = true;
+          setRotationDirection(null);
+        }
         const dx = moveEvent.clientX - lastX;
         const dy = moveEvent.clientY - lastY;
         lastX = moveEvent.clientX;
@@ -1165,6 +1193,7 @@ export default function App() {
     if (event.button !== 0) return;
     event.stopPropagation();
     event.preventDefault();
+    setRotationDirection(null);
     setSelection({ kind: 'text', id: text.id });
     setHoverTextId(text.id);
 
@@ -1212,6 +1241,7 @@ export default function App() {
     if (event.button !== 0) return;
     event.stopPropagation();
     event.preventDefault();
+    setRotationDirection(null);
     selectAnchor(agent);
 
     const startPointer = clientToCanvas(event.clientX, event.clientY);
@@ -1290,11 +1320,17 @@ export default function App() {
     setSelection({ kind: 'agent', id: anchor.id });
   };
 
+  const toggleRotation = (direction: RotationDirection) => {
+    setRotationDirection((current) => (current === direction ? null : direction));
+  };
+
   const resetView = () => {
+    setRotationDirection(null);
     setCamera(createInitialCamera());
   };
 
   const lookAtInfinity = () => {
+    setRotationDirection(null);
     setCamera((current) => cameraLookingAt(INFINITY_POLE, current.zoom));
   };
 
@@ -1392,6 +1428,7 @@ export default function App() {
     setSelectedClusterIds(null);
     setClusterQuery('');
     setHoverTextId(null);
+    setRotationDirection(null);
     setCamera(createInitialCamera());
     setDimsOpen(false);
   };
@@ -1560,6 +1597,36 @@ export default function App() {
             >
               <Compass size={15} /> 看 ∞
             </button>
+            <div className="rotate-controls" role="group" aria-label="缓慢旋转">
+              <button
+                type="button"
+                className={`btn icon-only rotate-btn${rotationDirection === 'cw' ? ' is-active' : ''}`}
+                onClick={() => toggleRotation('cw')}
+                title={
+                  rotationDirection === 'cw'
+                    ? '停止顺时针旋转'
+                    : '缓慢顺时针旋转'
+                }
+                aria-label="顺时针缓慢旋转"
+                aria-pressed={rotationDirection === 'cw'}
+              >
+                <RotateCw size={15} />
+              </button>
+              <button
+                type="button"
+                className={`btn icon-only rotate-btn${rotationDirection === 'ccw' ? ' is-active' : ''}`}
+                onClick={() => toggleRotation('ccw')}
+                title={
+                  rotationDirection === 'ccw'
+                    ? '停止逆时针旋转'
+                    : '缓慢逆时针旋转'
+                }
+                aria-label="逆时针缓慢旋转"
+                aria-pressed={rotationDirection === 'ccw'}
+              >
+                <RotateCcw size={15} />
+              </button>
+            </div>
             <button
               type="button"
               className="btn icon-only"

@@ -17,6 +17,7 @@ import {
   projectPair,
   projectText,
   rotateCameraByDrag,
+  rotateCameraByScreenRotation,
   roundValue,
   sphereToPair,
   type ViewportMetrics,
@@ -222,6 +223,38 @@ test('value formatting stays short and readable', () => {
   assert.equal(formatValue(8.5), '8.5');
   assert.equal(roundValue(-0.0001), 0);
   assert.equal(typeof loadState, 'function');
+});
+
+test('screen rotation rolls the map clockwise or counterclockwise around center', () => {
+  const camera = createInitialCamera();
+  const right = projectPair(2, 0, camera, TEST_METRICS);
+  assert.ok(right.x > TEST_METRICS.cx);
+
+  const clockwise = projectPair(
+    2,
+    0,
+    rotateCameraByScreenRotation(camera, Math.PI / 2),
+    TEST_METRICS,
+  );
+  assert.ok(clockwise.y > TEST_METRICS.cy);
+  assert.ok(Math.abs(clockwise.x - TEST_METRICS.cx) < 1e-6);
+
+  const counterClockwise = projectPair(
+    2,
+    0,
+    rotateCameraByScreenRotation(camera, -Math.PI / 2),
+    TEST_METRICS,
+  );
+  assert.ok(counterClockwise.y < TEST_METRICS.cy);
+  assert.ok(Math.abs(counterClockwise.x - TEST_METRICS.cx) < 1e-6);
+
+  const fullTurn = projectPair(
+    2,
+    0,
+    rotateCameraByScreenRotation(camera, Math.PI * 2),
+    TEST_METRICS,
+  );
+  assert.ok(Math.hypot(fullTurn.x - right.x, fullTurn.y - right.y) < 1e-6);
 });
 
 test('thousands of (0,0)/∞ texts collapse into one screen cluster', () => {

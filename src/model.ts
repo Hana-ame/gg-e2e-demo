@@ -247,6 +247,20 @@ export function rotateCameraByDrag(
 }
 
 /**
+ * Roll the camera around the screen view axis, keeping the screen center fixed.
+ * Positive `clockwiseRad` turns the projected map clockwise on screen.
+ */
+export function rotateCameraByScreenRotation(camera: Camera, clockwiseRad: number): Camera {
+  const amount = Number.isFinite(clockwiseRad) ? clockwiseRad : 0;
+  if (Math.abs(amount) < 1e-12) return camera;
+  const deltaQ = quatFromAxisAngle({ x: 0, y: 0, z: -1 }, amount);
+  return {
+    ...camera,
+    q: normalizeQuat(mulQuat(deltaQ, camera.q)),
+  };
+}
+
+/**
  * Returns a camera whose rotation places the given unit sphere point `target`
  * at the screen center (0, 0, -1).
  */

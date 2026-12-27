@@ -433,6 +433,24 @@ body.is-dragging * {
   gap: 6px;
 }
 
+.rotate-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.btn.is-active {
+  background: #aabbb4;
+  border-color: rgba(218, 229, 223, 0.42);
+  color: #111614;
+}
+
+.btn.is-active:hover {
+  background: #bccac4;
+  border-color: rgba(226, 235, 231, 0.58);
+  color: #0d1210;
+}
+
 .btn {
   appearance: none;
   display: inline-flex;
