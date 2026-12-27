@@ -1,11 +1,13 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import {
+  Compass,
   Layers,
   MapPin,
   Maximize2,
@@ -15,11 +17,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  BASE_FOCAL_SCALE,
+  cameraLookingAt,
   clampZoom,
   computeAnchorRecall,
   createAgentAnchor,
   createDefaultState,
   createEmptyText,
+  createInitialCamera,
   DIMENSION_COLORS,
   ensureDistinctPair,
   formatValue,
@@ -27,41 +32,36 @@ import {
   inversePair,
   loadState,
   markerColorForText,
-  MAP_RADIUS,
   normalizeState,
+  pairToSphere,
   projectPair,
+  projectSphereToScreen,
   projectText,
+  rotateCameraByDrag,
   roundValue,
   saveState,
   STORAGE_KEY,
   type AgentAnchor,
+  type Camera,
   type CanvasState,
   type Dimension,
   type Selection,
   type TextItem,
   type TextMapPoint,
-  type Viewport,
+  type Vec3,
+  type ViewportMetrics,
 } from './model';
 
-function createInitialViewport(): Viewport {
-  const width = typeof window !== 'undefined' ? window.innerWidth : 1440;
-  const height = typeof window !== 'undefined' ? window.innerHeight : 900;
-  const visibleWidth = Math.max(540, width - 410);
-  const topInset = 100;
-  const bottomInset = 145;
-  const usableHeight = Math.max(320, height - topInset - bottomInset);
-  const zoom = clampZoom(
-    Math.min(
-      1,
-      visibleWidth / (2 * MAP_RADIUS + 170),
-      usableHeight / (2 * MAP_RADIUS + 40),
-    ),
-  );
-  return {
-    x: Math.round(visibleWidth / 2),
-    y: Math.round(topInset + usableHeight / 2),
-    zoom,
-  };
+function computeViewportMetrics(width: number, height: number): ViewportMetrics {
+  const safeW = Math.max(320, width);
+  const safeH = Math.max(320, height);
+  const desktopInspectorInset = safeW > 1100 ? 392 : safeW > 820 ? 346 : 0;
+  const visibleW = Math.max(300, safeW - desktopInspectorInset);
+  const visibleH = safeW <= 820 ? Math.max(240, safeH - Math.min(safeH * 0.46, 420) - 20) : safeH;
+  const cx = visibleW / 2;
+  const cy = visibleH / 2;
+  const baseScale = Math.min(BASE_FOCAL_SCALE, Math.min(visibleW, visibleH) * 0.36);
+  return { width: safeW, height: safeH, cx, cy, baseScale };
 }
 
 function EditableNumber({
@@ -126,203 +126,241 @@ function EditableNumber({
   );
 }
 
-const GRID_VALUES = [-16, -8, -4, -2, -1, -0.5, -0.25, 0.25, 0.5, 1, 2, 4, 8, 16];
-const GRID_SAMPLES = 97;
+/* ---------- Real-time projected grid on the Riemann sphere ---------- */
 
-function sampleInfiniteAxis(t: number): number {
-  const sign = t < 0 ? -1 : 1;
-  return sign * (Math.exp(Math.abs(t) * 3.8) - 1);
-}
+const MAGNITUDE_RINGS = [0.25, 0.5, 1, 2, 4, 10];
+const DIAGONAL_MERIDIANS = [Math.PI / 4, (3 * Math.PI) / 4];
 
-function buildGraticulePath(fixed: number, mode: 'a' | 'b', radius: number): string {
-  const segments: string[] = [];
-  for (let index = 0; index < GRID_SAMPLES; index += 1) {
-    const t = -1 + (2 * index) / (GRID_SAMPLES - 1);
-    const varying = sampleInfiniteAxis(t);
-    const point =
-      mode === 'a'
-        ? projectPair(fixed, varying, radius)
-        : projectPair(varying, fixed, radius);
-    segments.push(`${index === 0 ? 'M' : 'L'} ${point.dx.toFixed(1)} ${point.dy.toFixed(1)}`);
+function buildProjectedPath(
+  points: Vec3[],
+  camera: Camera,
+  metrics: ViewportMetrics,
+  closed: boolean,
+): string {
+  const parts: string[] = [];
+  const maxJump = Math.max(metrics.width, metrics.height) * 0.75;
+  const total = closed ? points.length + 1 : points.length;
+  let penDown = false;
+  let prevX = 0;
+  let prevY = 0;
+
+  for (let i = 0; i < total; i += 1) {
+    const sample = points[i % points.length];
+    const proj = projectSphereToScreen(sample, camera, metrics);
+    if (!proj.visible) {
+      penDown = false;
+      continue;
+    }
+    if (penDown && Math.hypot(proj.x - prevX, proj.y - prevY) > maxJump) {
+      penDown = false;
+    }
+    parts.push(`${penDown ? 'L' : 'M'} ${proj.x.toFixed(1)} ${proj.y.toFixed(1)}`);
+    prevX = proj.x;
+    prevY = proj.y;
+    penDown = true;
   }
-  return segments.join(' ');
+
+  return parts.join(' ');
 }
 
-const GRATICULE_PATHS = GRID_VALUES.flatMap((value) => [
-  {
-    key: `a-${value}`,
-    d: buildGraticulePath(value, 'a', MAP_RADIUS),
-    major: Math.abs(value) === 0.25 || Math.abs(value) === 1 || Math.abs(value) === 4,
-  },
-  {
-    key: `b-${value}`,
-    d: buildGraticulePath(value, 'b', MAP_RADIUS),
-    major: Math.abs(value) === 0.25 || Math.abs(value) === 1 || Math.abs(value) === 4,
-  },
-]);
+function sampleGreatCircle(azimuth: number, steps = 144): Vec3[] {
+  const cosA = Math.cos(azimuth);
+  const sinA = Math.sin(azimuth);
+  const pts: Vec3[] = [];
+  for (let i = 0; i < steps; i += 1) {
+    const t = -Math.PI + (2 * Math.PI * i) / steps;
+    const s = Math.sin(t);
+    pts.push({ x: s * cosA, y: s * sinA, z: -Math.cos(t) });
+  }
+  return pts;
+}
 
-function MapChart({ dimX, dimY }: { dimX: Dimension; dimY: Dimension }) {
-  const xTicks = GRID_VALUES.filter((value) => Math.abs(value) <= 8).map((value) => ({
-    value,
-    point: projectPair(value, 0, MAP_RADIUS),
-  }));
-  const yTicks = GRID_VALUES.filter((value) => Math.abs(value) <= 8).map((value) => ({
-    value,
-    point: projectPair(0, value, MAP_RADIUS),
-  }));
+function sampleMagnitudeRing(magnitude: number, steps = 120): Vec3[] {
+  const r2 = magnitude * magnitude;
+  const denom = 1 + r2;
+  const rho = (2 * magnitude) / denom;
+  const z = (1 - r2) / denom;
+  const pts: Vec3[] = [];
+  for (let i = 0; i < steps; i += 1) {
+    const angle = (2 * Math.PI * i) / steps;
+    pts.push({ x: rho * Math.cos(angle), y: rho * Math.sin(angle), z });
+  }
+  return pts;
+}
+
+const AXIS_X_CIRCLE = sampleGreatCircle(0, 160);
+const AXIS_Y_CIRCLE = sampleGreatCircle(Math.PI / 2, 160);
+const DIAGONAL_CIRCLES = DIAGONAL_MERIDIANS.map((angle) => sampleGreatCircle(angle, 128));
+const RING_SAMPLES = MAGNITUDE_RINGS.map((m) => ({
+  m,
+  equator: m === 1,
+  points: sampleMagnitudeRing(m, 120),
+}));
+
+const ORIGIN_POLE: Vec3 = { x: 0, y: 0, z: -1 };
+const INFINITY_POLE: Vec3 = { x: 0, y: 0, z: 1 };
+
+function MapChart({
+  camera,
+  metrics,
+  dimX,
+  dimY,
+}: {
+  camera: Camera;
+  metrics: ViewportMetrics;
+  dimX: Dimension;
+  dimY: Dimension;
+}) {
+  const grid = useMemo(() => {
+    const axisXPath = buildProjectedPath(AXIS_X_CIRCLE, camera, metrics, true);
+    const axisYPath = buildProjectedPath(AXIS_Y_CIRCLE, camera, metrics, true);
+    const diagonals = DIAGONAL_CIRCLES.map((pts, index) => ({
+      key: `diag-${index}`,
+      d: buildProjectedPath(pts, camera, metrics, true),
+    }));
+    const rings = RING_SAMPLES.map((ring) => ({
+      key: `ring-${ring.m}`,
+      m: ring.m,
+      equator: ring.equator,
+      d: buildProjectedPath(ring.points, camera, metrics, true),
+    }));
+
+    const origin = projectSphereToScreen(ORIGIN_POLE, camera, metrics);
+    const infinity = projectSphereToScreen(INFINITY_POLE, camera, metrics);
+
+    const axisLabels = [
+      { key: 'px', label: `+${dimX.name} (1)`, ...projectSphereToScreen(pairToSphere(1, 0), camera, metrics) },
+      { key: 'nx', label: `−${dimX.name} (-1)`, ...projectSphereToScreen(pairToSphere(-1, 0), camera, metrics) },
+      { key: 'py', label: `+${dimY.name} (1)`, ...projectSphereToScreen(pairToSphere(0, 1), camera, metrics) },
+      { key: 'ny', label: `−${dimY.name} (-1)`, ...projectSphereToScreen(pairToSphere(0, -1), camera, metrics) },
+    ];
+
+    const ringTicks = [0.5, 2].map((m) => ({
+      key: `tick-${m}`,
+      label: `m=${m}`,
+      ...projectSphereToScreen(pairToSphere(m, 0), camera, metrics),
+    }));
+
+    return { axisXPath, axisYPath, diagonals, rings, origin, infinity, axisLabels, ringTicks };
+  }, [camera, metrics, dimX.name, dimY.name]);
+
+  const inScreen = (x: number, y: number) =>
+    x >= 16 && x <= metrics.width - 16 && y >= 16 && y <= metrics.height - 16;
 
   return (
     <svg
       className="map-svg"
-      viewBox="-680 -520 1360 1040"
-      width={1360}
-      height={1040}
-      style={{ left: -680, top: -520 }}
-      aria-label="2D 投影地图"
+      width={metrics.width}
+      height={metrics.height}
+      viewBox={`0 0 ${metrics.width} ${metrics.height}`}
+      aria-label="动态球极投影地图"
     >
       <g className="projection-grid">
-        {GRATICULE_PATHS.map((path) => (
+        {grid.diagonals.map((item) => (
           <path
-            key={path.key}
-            d={path.d}
+            key={item.key}
+            d={item.d}
             fill="none"
-            stroke={
-              path.major
-                ? 'rgba(205, 220, 213, 0.22)'
-                : 'rgba(205, 220, 213, 0.12)'
-            }
-            strokeWidth={path.major ? 1 : 0.8}
+            stroke="rgba(196, 212, 204, 0.08)"
+            strokeWidth={0.85}
           />
         ))}
+        {grid.rings.map((ring) => (
+          <path
+            key={ring.key}
+            d={ring.d}
+            fill="none"
+            stroke={
+              ring.equator
+                ? 'rgba(196, 212, 204, 0.17)'
+                : 'rgba(196, 212, 204, 0.085)'
+            }
+            strokeWidth={ring.equator ? 1 : 0.85}
+            strokeDasharray={ring.equator ? undefined : '3 5'}
+          />
+        ))}
+        <path
+          d={grid.axisXPath}
+          fill="none"
+          stroke="rgba(214, 228, 221, 0.3)"
+          strokeWidth={1.15}
+        />
+        <path
+          d={grid.axisYPath}
+          fill="none"
+          stroke="rgba(214, 228, 221, 0.3)"
+          strokeWidth={1.15}
+        />
       </g>
 
-      <line
-        x1={-MAP_RADIUS}
-        y1={0}
-        x2={MAP_RADIUS}
-        y2={0}
-        stroke="rgba(216, 228, 222, 0.42)"
-        strokeWidth="1.1"
-      />
-      <line
-        x1={0}
-        y1={-MAP_RADIUS}
-        x2={0}
-        y2={MAP_RADIUS}
-        stroke="rgba(216, 228, 222, 0.42)"
-        strokeWidth="1.1"
-      />
+      {grid.origin.visible && inScreen(grid.origin.x, grid.origin.y) && (
+        <g transform={`translate(${grid.origin.x.toFixed(1)} ${grid.origin.y.toFixed(1)})`}>
+          <line x1={-6} y1={0} x2={6} y2={0} stroke="rgba(222, 234, 228, 0.52)" strokeWidth={1} />
+          <line x1={0} y1={-6} x2={0} y2={6} stroke="rgba(222, 234, 228, 0.52)" strokeWidth={1} />
+          <text
+            x={9}
+            y={4}
+            fontSize="11"
+            fill="rgba(202, 216, 209, 0.62)"
+            style={{ pointerEvents: 'none', userSelect: 'none' }}
+          >
+            原点 (±大数)
+          </text>
+        </g>
+      )}
 
-      {xTicks.map(({ value, point }) => (
-        <line
-          key={`tx-${value}`}
-          x1={point.dx}
-          y1={-3.5}
-          x2={point.dx}
-          y2={3.5}
-          stroke="rgba(210, 223, 217, 0.48)"
-          strokeWidth="1"
-        />
-      ))}
-      {yTicks.map(({ value, point }) => (
-        <line
-          key={`ty-${value}`}
-          x1={-3.5}
-          y1={point.dy}
-          x2={3.5}
-          y2={point.dy}
-          stroke="rgba(210, 223, 217, 0.48)"
-          strokeWidth="1"
-        />
-      ))}
+      {grid.infinity.visible && inScreen(grid.infinity.x, grid.infinity.y) && (
+        <g transform={`translate(${grid.infinity.x.toFixed(1)} ${grid.infinity.y.toFixed(1)})`}>
+          <circle
+            cx={0}
+            cy={0}
+            r={4.5}
+            fill="none"
+            stroke="rgba(222, 234, 228, 0.58)"
+            strokeWidth={1.1}
+          />
+          <text
+            x={9}
+            y={4}
+            fontSize="11.5"
+            fontWeight="600"
+            fill="rgba(220, 232, 226, 0.72)"
+            style={{ pointerEvents: 'none', userSelect: 'none' }}
+          >
+            ∞ (0, 0)
+          </text>
+        </g>
+      )}
 
-      <path d={`M ${MAP_RADIUS} 0 l -10 -5 v 10 z`} fill="rgba(216, 228, 222, 0.62)" />
-      <path d={`M 0 ${-MAP_RADIUS} l -5 10 h 10 z`} fill="rgba(216, 228, 222, 0.62)" />
+      {grid.axisLabels.map((item) =>
+        item.visible && inScreen(item.x, item.y) ? (
+          <text
+            key={item.key}
+            x={item.x + 8}
+            y={item.y - 6}
+            fontSize="11"
+            fill="rgba(198, 213, 206, 0.54)"
+            style={{ pointerEvents: 'none', userSelect: 'none' }}
+          >
+            {item.label}
+          </text>
+        ) : null,
+      )}
 
-      <g transform={`translate(0 ${-MAP_RADIUS})`}>
-        <text
-          x={9}
-          y={5}
-          fontSize="15"
-          fontWeight="600"
-          fill="rgba(231, 238, 235, 0.76)"
-          style={{ pointerEvents: 'none', userSelect: 'none' }}
-        >
-          ∞
-        </text>
-      </g>
-
-      <g className="map-origin-mark">
-        <line
-          x1={-8}
-          y1={0}
-          x2={8}
-          y2={0}
-          stroke="rgba(214, 226, 220, 0.55)"
-          strokeWidth="1"
-        />
-        <line
-          x1={0}
-          y1={-8}
-          x2={0}
-          y2={8}
-          stroke="rgba(214, 226, 220, 0.55)"
-          strokeWidth="1"
-        />
-        <circle cx={0} cy={0} r={2.4} fill="rgba(230, 238, 234, 0.9)" />
-        <text
-          x={12}
-          y={21}
-          fontSize="13"
-          fill="rgba(218, 229, 223, 0.82)"
-          style={{ pointerEvents: 'none', userSelect: 'none' }}
-        >
-          原点 · 大值汇聚
-        </text>
-      </g>
-
-      <text
-        x={MAP_RADIUS + 28}
-        y={-14}
-        textAnchor="start"
-        fontSize="17"
-        fontWeight="600"
-        fill="rgba(242, 246, 244, 0.98)"
-        style={{ pointerEvents: 'none', userSelect: 'none' }}
-      >
-        X · {dimX.name} +
-      </text>
-      <text
-        x={-MAP_RADIUS - 28}
-        y={-14}
-        textAnchor="end"
-        fontSize="15"
-        fill="rgba(210, 220, 215, 0.78)"
-        style={{ pointerEvents: 'none', userSelect: 'none' }}
-      >
-        X · {dimX.name} −
-      </text>
-      <text
-        x={-MAP_RADIUS - 28}
-        y={-MAP_RADIUS + 4}
-        textAnchor="start"
-        fontSize="17"
-        fontWeight="600"
-        fill="rgba(242, 246, 244, 0.98)"
-        style={{ pointerEvents: 'none', userSelect: 'none' }}
-      >
-        Y · {dimY.name} +
-      </text>
-      <text
-        x={-MAP_RADIUS - 28}
-        y={MAP_RADIUS + 4}
-        textAnchor="start"
-        fontSize="15"
-        fill="rgba(210, 220, 215, 0.78)"
-        style={{ pointerEvents: 'none', userSelect: 'none' }}
-      >
-        Y · {dimY.name} −
-      </text>
+      {grid.ringTicks.map((item) =>
+        item.visible && inScreen(item.x, item.y) ? (
+          <text
+            key={item.key}
+            x={item.x + 6}
+            y={item.y + 12}
+            fontSize="10"
+            fill="rgba(182, 198, 191, 0.42)"
+            style={{ pointerEvents: 'none', userSelect: 'none' }}
+          >
+            {item.label}
+          </text>
+        ) : null,
+      )}
     </svg>
   );
 }
@@ -334,7 +372,7 @@ function TextMarkerView({
   dimY,
   selected,
   highlighted,
-  labelScale,
+  metrics,
   onPointerDown,
   onHover,
 }: {
@@ -344,22 +382,14 @@ function TextMarkerView({
   dimY: Dimension;
   selected: boolean;
   highlighted: boolean;
-  labelScale: number;
+  metrics: ViewportMetrics;
   onPointerDown: (event: ReactPointerEvent<HTMLDivElement>, text: TextItem) => void;
   onHover: (textId: string | null) => void;
 }) {
+  if (!point.visible) return null;
+
   const color = markerColorForText(text.id);
-  let labelPos: 'right' | 'left' | 'below' | 'above' = 'right';
-  if (point.atInfinity) labelPos = 'above';
-  else if (point.rho < 0.02) labelPos = 'below';
-  else if (point.rho < 0.35) {
-    const mostlyHorizontal = Math.abs(point.dx) >= Math.abs(point.dy) * 2.2;
-    if (mostlyHorizontal) labelPos = point.dx < 0 ? 'left' : 'right';
-    else labelPos = point.dy < 0 ? 'above' : 'below';
-  }
-  else if (point.dy > MAP_RADIUS * 0.82) labelPos = 'above';
-  else if (point.dy < -MAP_RADIUS * 0.82) labelPos = 'below';
-  else if (point.dx < -MAP_RADIUS * 0.28) labelPos = 'left';
+  const labelPos: 'right' | 'left' = point.x > metrics.width - 260 ? 'left' : 'right';
 
   return (
     <div
@@ -367,23 +397,17 @@ function TextMarkerView({
       data-interactive
       data-node-type="text"
       data-text-id={text.id}
-      style={{ left: point.dx, top: point.dy, zIndex: selected ? 44 : highlighted ? 38 : 24 }}
+      style={{ left: point.x, top: point.y, zIndex: selected ? 44 : highlighted ? 38 : 24 }}
       onPointerDown={(event) => onPointerDown(event, text)}
       onPointerEnter={() => onHover(text.id)}
       onPointerLeave={() => onHover(null)}
     >
-      <div
-        className="marker-inner"
-        style={{ transform: `scale(${labelScale})` }}
-      >
-        <span className="marker-halo" style={{ background: color }} />
-        <span className="marker-dot" style={{ background: color }} />
-        <div className={`marker-label pos-${labelPos}`}>
-          <div className="marker-title">{text.title || '未命名文本'}</div>
-          <div className="marker-meta">
-            {dimX.name} {formatValue(point.a)} · {dimY.name} {formatValue(point.b)}
-            {point.atInfinity ? ' · ∞' : ''}
-          </div>
+      <span className="marker-dot" style={{ background: color }} />
+      <div className={`marker-label pos-${labelPos}`}>
+        <div className="marker-title">{text.title || '未命名文本'}</div>
+        <div className="marker-meta">
+          {dimX.name} {formatValue(point.a)} · {dimY.name} {formatValue(point.b)}
+          {point.atInfinity ? ' · ∞' : ''}
         </div>
       </div>
     </div>
@@ -394,38 +418,39 @@ function AnchorPinView({
   agent,
   dimX,
   dimY,
+  screenX,
+  screenY,
+  visible,
   selected,
-  labelScale,
   onPointerDown,
 }: {
   agent: AgentAnchor;
   dimX: Dimension;
   dimY: Dimension;
+  screenX: number;
+  screenY: number;
+  visible: boolean;
   selected: boolean;
-  labelScale: number;
   onPointerDown: (event: ReactPointerEvent<HTMLDivElement>, agent: AgentAnchor) => void;
 }) {
+  if (!visible) return null;
+
   return (
     <div
       className={`anchor-wrap${selected ? ' is-selected' : ''}`}
       data-interactive
       data-anchor-id={agent.id}
-      style={{ left: agent.x, top: agent.y, zIndex: selected ? 46 : 30 }}
+      style={{ left: screenX, top: screenY, zIndex: selected ? 46 : 30 }}
       onPointerDown={(event) => onPointerDown(event, agent)}
       aria-label={`${agent.name} 访问锚点`}
     >
-      <div
-        className="anchor-inner"
-        style={{ transform: `scale(${labelScale})` }}
-      >
-        <span className="anchor-hit" />
-        <span className="anchor-orb" aria-hidden="true" />
-        <div className="anchor-label">
-          <span className="anchor-name">{agent.name}</span>
-          <span className="anchor-pair">
-            {dimX.name} × {dimY.name}
-          </span>
-        </div>
+      <span className="anchor-hit" />
+      <span className="anchor-orb" aria-hidden="true" />
+      <div className="anchor-label">
+        <span className="anchor-name">{agent.name}</span>
+        <span className="anchor-pair">
+          {dimX.name} × {dimY.name}
+        </span>
       </div>
     </div>
   );
@@ -434,7 +459,11 @@ function AnchorPinView({
 export default function App() {
   const [state, setState] = useState<CanvasState>(() => loadState());
   const [selection, setSelection] = useState<Selection>(null);
-  const [viewport, setViewport] = useState<Viewport>(() => createInitialViewport());
+  const [camera, setCamera] = useState<Camera>(() => createInitialCamera());
+  const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1440,
+    height: typeof window !== 'undefined' ? window.innerHeight : 900,
+  }));
   const [hoverTextId, setHoverTextId] = useState<string | null>(null);
   const [dimsOpen, setDimsOpen] = useState(false);
   const [newDimName, setNewDimName] = useState('');
@@ -443,6 +472,30 @@ export default function App() {
   useEffect(() => {
     saveState(state);
   }, [state]);
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setCanvasSize({ width: rect.width, height: rect.height });
+      }
+    };
+    update();
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(update);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+
+  const metrics = useMemo(
+    () => computeViewportMetrics(canvasSize.width, canvasSize.height),
+    [canvasSize.width, canvasSize.height],
+  );
 
   const selectedText =
     selection?.kind === 'text' ? state.texts.find((text) => text.id === selection.id) ?? null : null;
@@ -453,10 +506,24 @@ export default function App() {
   const axisDimY =
     state.dimensions.find((dim) => dim.id === state.view.dimY) ?? state.dimensions[1];
   const highlightTextId = hoverTextId ?? (selectedText ? selectedText.id : null);
-  const projectedTexts = state.texts.map((text) => ({
-    text,
-    point: projectText(text, state.view.dimX, state.view.dimY),
-  }));
+
+  const projectedTexts = useMemo(
+    () =>
+      state.texts.map((text) => ({
+        text,
+        point: projectText(text, state.view.dimX, state.view.dimY, camera, metrics),
+      })),
+    [state.texts, state.view.dimX, state.view.dimY, camera, metrics],
+  );
+
+  const projectedAgents = useMemo(
+    () =>
+      state.agents.map((agent) => ({
+        agent,
+        proj: projectPair(agent.a, agent.b, camera, metrics),
+      })),
+    [state.agents, camera, metrics],
+  );
 
   const stopDragListeners = (move: (event: PointerEvent) => void, up: () => void) => {
     const cleanup = () => {
@@ -472,6 +539,15 @@ export default function App() {
     document.body.classList.add('is-dragging');
   };
 
+  const clientToCanvas = (clientX: number, clientY: number): { x: number; y: number } => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return { x: metrics.cx, y: metrics.cy };
+    return {
+      x: clientX - rect.left,
+      y: clientY - rect.top,
+    };
+  };
+
   const handlePanPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     const target = event.target as Element;
@@ -479,18 +555,20 @@ export default function App() {
 
     const startX = event.clientX;
     const startY = event.clientY;
-    const startViewportX = viewport.x;
-    const startViewportY = viewport.y;
+    let lastX = startX;
+    let lastY = startY;
     let moved = false;
 
     stopDragListeners(
       (moveEvent) => {
         if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) > 3) moved = true;
-        setViewport((current) => ({
-          ...current,
-          x: startViewportX + (moveEvent.clientX - startX),
-          y: startViewportY + (moveEvent.clientY - startY),
-        }));
+        const dx = moveEvent.clientX - lastX;
+        const dy = moveEvent.clientY - lastY;
+        lastX = moveEvent.clientX;
+        lastY = moveEvent.clientY;
+        if (dx !== 0 || dy !== 0) {
+          setCamera((current) => rotateCameraByDrag(current, dx, dy, metrics.baseScale));
+        }
       },
       () => {
         if (!moved) setSelection(null);
@@ -500,30 +578,11 @@ export default function App() {
 
   const handleWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
     event.preventDefault();
-    const rect = canvasRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const pointerX = event.clientX - rect.left;
-    const pointerY = event.clientY - rect.top;
     const factor = Math.exp(-event.deltaY * 0.0012);
-    setViewport((current) => {
-      const nextZoom = clampZoom(current.zoom * factor);
-      const worldX = (pointerX - current.x) / current.zoom;
-      const worldY = (pointerY - current.y) / current.zoom;
-      return {
-        zoom: nextZoom,
-        x: pointerX - worldX * nextZoom,
-        y: pointerY - worldY * nextZoom,
-      };
-    });
-  };
-
-  const clientToWorld = (clientX: number, clientY: number): { x: number; y: number } => {
-    const rect = canvasRef.current?.getBoundingClientRect();
-    if (!rect) return { x: 0, y: 0 };
-    return {
-      x: (clientX - rect.left - viewport.x) / viewport.zoom,
-      y: (clientY - rect.top - viewport.y) / viewport.zoom,
-    };
+    setCamera((current) => ({
+      ...current,
+      zoom: clampZoom(current.zoom * factor),
+    }));
   };
 
   const startDragText = (event: ReactPointerEvent<HTMLDivElement>, text: TextItem) => {
@@ -535,15 +594,16 @@ export default function App() {
 
     const dimX = state.view.dimX;
     const dimY = state.view.dimY;
-    const startWorld = clientToWorld(event.clientX, event.clientY);
-    const startPoint = projectPair(getValue(text, dimX), getValue(text, dimY), MAP_RADIUS);
-    const offsetX = startPoint.dx - startWorld.x;
-    const offsetY = startPoint.dy - startWorld.y;
+    const startPointer = clientToCanvas(event.clientX, event.clientY);
+    const startProj = projectPair(getValue(text, dimX), getValue(text, dimY), camera, metrics);
+    const offsetX = startProj.x - startPointer.x;
+    const offsetY = startProj.y - startPointer.y;
+    const activeCamera = camera;
 
     stopDragListeners(
       (moveEvent) => {
-        const world = clientToWorld(moveEvent.clientX, moveEvent.clientY);
-        const pair = inversePair(world.x + offsetX, world.y + offsetY, MAP_RADIUS);
+        const pos = clientToCanvas(moveEvent.clientX, moveEvent.clientY);
+        const pair = inversePair(pos.x + offsetX, pos.y + offsetY, activeCamera, metrics);
         setState((current) => ({
           ...current,
           texts: current.texts.map((item) =>
@@ -578,19 +638,20 @@ export default function App() {
     event.preventDefault();
     selectAnchor(agent);
 
-    const startWorld = clientToWorld(event.clientX, event.clientY);
-    const offsetX = agent.x - startWorld.x;
-    const offsetY = agent.y - startWorld.y;
+    const startPointer = clientToCanvas(event.clientX, event.clientY);
+    const startProj = projectPair(agent.a, agent.b, camera, metrics);
+    const offsetX = startProj.x - startPointer.x;
+    const offsetY = startProj.y - startPointer.y;
+    const activeCamera = camera;
 
     stopDragListeners(
       (moveEvent) => {
-        const world = clientToWorld(moveEvent.clientX, moveEvent.clientY);
-        const nextX = Math.round(world.x + offsetX);
-        const nextY = Math.round(world.y + offsetY);
+        const pos = clientToCanvas(moveEvent.clientX, moveEvent.clientY);
+        const pair = inversePair(pos.x + offsetX, pos.y + offsetY, activeCamera, metrics);
         setState((current) => ({
           ...current,
           agents: current.agents.map((item) =>
-            item.id === agent.id ? { ...item, x: nextX, y: nextY } : item,
+            item.id === agent.id ? { ...item, a: pair.a, b: pair.b } : item,
           ),
         }));
       },
@@ -620,32 +681,25 @@ export default function App() {
     });
   };
 
+  const focusSpherePoint = (p: Vec3) => {
+    setCamera((current) => cameraLookingAt(p, current.zoom));
+  };
+
   const addText = () => {
     const text = createEmptyText(state.dimensions);
     setState((current) => ({ ...current, texts: [...current.texts, text] }));
     setSelection({ kind: 'text', id: text.id });
     setHoverTextId(null);
+    focusSpherePoint(INFINITY_POLE);
   };
 
   const addAnchor = () => {
-    const width = typeof window !== 'undefined' ? window.innerWidth : 1440;
-    const height = typeof window !== 'undefined' ? window.innerHeight : 900;
-    const visibleWidth = Math.max(540, width - 410);
-    const centerWorldX = (visibleWidth / 2 - viewport.x) / viewport.zoom;
-    const centerWorldY = (height / 2 - viewport.y) / viewport.zoom;
-    const offset = (state.agents.length % 4) * 46;
-    let x = Math.round(centerWorldX - 70 + offset);
-    let y = Math.round(centerWorldY + 58);
-    const distance = Math.hypot(x, y);
-    if (distance > MAP_RADIUS - 34) {
-      const scale = (MAP_RADIUS - 34) / distance;
-      x = Math.round(x * scale);
-      y = Math.round(y * scale);
-    }
+    const jitter = ((state.agents.length % 4) - 1.5) * 28;
+    const pair = inversePair(metrics.cx + jitter, metrics.cy + 24, camera, metrics);
     const anchor = createAgentAnchor(
       state.dimensions,
-      x,
-      y,
+      pair.a,
+      pair.b,
       state.agents.length,
       state.view,
     );
@@ -654,7 +708,11 @@ export default function App() {
   };
 
   const resetView = () => {
-    setViewport(createInitialViewport());
+    setCamera(createInitialCamera());
+  };
+
+  const lookAtInfinity = () => {
+    setCamera((current) => cameraLookingAt(INFINITY_POLE, current.zoom));
   };
 
   const updateText = (textId: string, patch: Partial<TextItem>) => {
@@ -753,12 +811,11 @@ export default function App() {
     setState(normalizeState(fresh));
     setSelection(null);
     setHoverTextId(null);
-    setViewport(createInitialViewport());
+    setCamera(createInitialCamera());
     setDimsOpen(false);
   };
 
   const recallRows = selectedAgent ? computeAnchorRecall(state, selectedAgent) : [];
-  const labelScale = 1 / viewport.zoom;
 
   return (
     <div className="app">
@@ -768,49 +825,42 @@ export default function App() {
         onPointerDown={handlePanPointerDown}
         onWheel={handleWheel}
       >
-        <div
-          className="world"
-          style={{
-            transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`,
-          }}
-        >
-          <div className="map-chart">
-            <MapChart dimX={axisDimX} dimY={axisDimY} />
-          </div>
+        <MapChart camera={camera} metrics={metrics} dimX={axisDimX} dimY={axisDimY} />
 
-          {projectedTexts.map(({ text, point }) => (
-            <TextMarkerView
-              key={text.id}
-              text={text}
-              point={point}
-              dimX={axisDimX}
-              dimY={axisDimY}
-              selected={selection?.kind === 'text' && selection.id === text.id}
-              highlighted={highlightTextId === text.id}
-              labelScale={labelScale}
-              onPointerDown={startDragText}
-              onHover={setHoverTextId}
-            />
-          ))}
+        {projectedTexts.map(({ text, point }) => (
+          <TextMarkerView
+            key={text.id}
+            text={text}
+            point={point}
+            dimX={axisDimX}
+            dimY={axisDimY}
+            selected={selection?.kind === 'text' && selection.id === text.id}
+            highlighted={highlightTextId === text.id}
+            metrics={metrics}
+            onPointerDown={startDragText}
+            onHover={setHoverTextId}
+          />
+        ))}
 
-          {state.agents.map((agent) => (
-            <AnchorPinView
-              key={agent.id}
-              agent={agent}
-              dimX={
-                state.dimensions.find((dim) => dim.id === agent.dimX) ??
-                state.dimensions[0]
-              }
-              dimY={
-                state.dimensions.find((dim) => dim.id === agent.dimY) ??
-                state.dimensions[1]
-              }
-              selected={selection?.kind === 'agent' && selection.id === agent.id}
-              labelScale={labelScale}
-              onPointerDown={startDragAnchor}
-            />
-          ))}
-        </div>
+        {projectedAgents.map(({ agent, proj }) => (
+          <AnchorPinView
+            key={agent.id}
+            agent={agent}
+            dimX={
+              state.dimensions.find((dim) => dim.id === agent.dimX) ??
+              state.dimensions[0]
+            }
+            dimY={
+              state.dimensions.find((dim) => dim.id === agent.dimY) ??
+              state.dimensions[1]
+            }
+            screenX={proj.x}
+            screenY={proj.y}
+            visible={proj.visible}
+            selected={selection?.kind === 'agent' && selection.id === agent.id}
+            onPointerDown={startDragAnchor}
+          />
+        ))}
       </div>
 
       <header className="topbar" data-interactive>
@@ -820,7 +870,7 @@ export default function App() {
           </div>
           <div>
             <h1>文本召回画布</h1>
-            <p>2D 投影地图 · 所有文本标记在同一张坐标图上</p>
+            <p>动态黎曼球 · 实时球极投影</p>
           </div>
         </div>
         <div className="topbar-right">
@@ -830,7 +880,7 @@ export default function App() {
               <select
                 value={state.view.dimX}
                 onChange={(event) => changeViewDim('dimX', event.target.value)}
-                aria-label="映射横轴维度"
+                aria-label="映射第一坐标维度"
               >
                 {state.dimensions.map((dim) => (
                   <option key={dim.id} value={dim.id}>
@@ -844,7 +894,7 @@ export default function App() {
               <select
                 value={state.view.dimY}
                 onChange={(event) => changeViewDim('dimY', event.target.value)}
-                aria-label="映射纵轴维度"
+                aria-label="映射第二坐标维度"
               >
                 {state.dimensions.map((dim) => (
                   <option key={dim.id} value={dim.id}>
@@ -866,10 +916,18 @@ export default function App() {
             </button>
             <button
               type="button"
+              className="btn"
+              onClick={lookAtInfinity}
+              title="旋转球面查看 ∞ (0, 0) 点"
+            >
+              <Compass size={15} /> 看 ∞
+            </button>
+            <button
+              type="button"
               className="btn icon-only"
               onClick={resetView}
-              title="重置视图"
-              aria-label="重置视图"
+              title="回到原点视角"
+              aria-label="回到原点视角"
             >
               <Maximize2 size={15} />
             </button>
@@ -877,16 +935,8 @@ export default function App() {
         </div>
       </header>
 
-      <div className="map-legend" data-panel>
-        <div className="legend-title">2D 投影规则</div>
-        <div className="legend-formula">ρ = R / (1 + √(a² + b²)) · θ = atan2(b, a)</div>
-        <div className="legend-note">
-          曲线网格由映射逐点计算 · (0, 0) → ∞ 边界 · ±大数 → 原点附近 · 只映射这两个坐标
-        </div>
-      </div>
-
       <div className="canvas-hint">
-        滚轮缩放 · 拖空白平移 · 拖文本标记反改映射坐标 · 拖锚点设置访问位置
+        拖空白旋转球面重算投影 · 滚轮缩放焦距 · 拖文本标记反算坐标 · 拖锚点设置访问位置
       </div>
 
       <aside className="inspector" data-panel>
@@ -895,7 +945,7 @@ export default function App() {
             <div className="eyebrow">
               {selectedText ? 'TEXT NODE' : selectedAgent ? 'ACCESS ANCHOR' : 'OVERVIEW'}
             </div>
-            <h2>{selectedText ? '文本节点' : selectedAgent ? '访问锚点' : '地图概览'}</h2>
+            <h2>{selectedText ? '文本节点' : selectedAgent ? '访问锚点' : '投影概览'}</h2>
           </div>
           {selection && (
             <button
@@ -913,21 +963,24 @@ export default function App() {
         {!selectedText && !selectedAgent && (
           <div className="inspector-body">
             <p className="lead">
-              这是一张 2D 地图：所有 text 都按当前映射的两个坐标标记在图上；agent
-              不占文本节点，只以一个小球锚点出现在地图上。
+              选中的两个维度先球极化到单位球面，再按当前四元数视角实时球极投影到无边框 2D 平面；agent 仅以小锚点标记访问位置。
             </p>
 
             <div className="formula-card">
               <div className="formula-row">
-                <span className="formula-key">ρ</span>
-                <code>R / (1 + √(a² + b²))</code>
+                <span className="formula-key">S²</span>
+                <code>(2a, 2b, 1−r²) / (1+r²)</code>
               </div>
               <div className="formula-row">
-                <span className="formula-key">θ</span>
-                <code>atan2(b, a)</code>
+                <span className="formula-key">视角</span>
+                <code>P&apos; = R(q)·P</code>
+              </div>
+              <div className="formula-row">
+                <span className="formula-key">投影</span>
+                <code>x = cx + k·X&apos;/(1−Z&apos;), y = cy − k·Y&apos;/(1−Z&apos;)</code>
               </div>
               <div className="formula-foot">
-                (0, 0) → 边界 ∞；+大数 / -大数 → 原点附近；拖动用逆映射改坐标；网格按此式计算
+                (0, 0) → 北极 ∞ 点；±大数 → 南极原点；拖动旋转球面实时重算网格与点位
               </div>
             </div>
 
@@ -965,7 +1018,10 @@ export default function App() {
                         type="button"
                         className="anchor-list-row"
                         key={agent.id}
-                        onClick={() => selectAnchor(agent)}
+                        onClick={() => {
+                          selectAnchor(agent);
+                          focusSpherePoint(pairToSphere(agent.a, agent.b));
+                        }}
                       >
                         <MapPin size={14} />
                         <span className="anchor-list-info">
@@ -975,7 +1031,7 @@ export default function App() {
                           </small>
                         </span>
                         <span className="anchor-coords">
-                          {Math.round(agent.x)}, {Math.round(agent.y)}
+                          {formatValue(agent.a)}, {formatValue(agent.b)}
                         </span>
                       </button>
                     );
@@ -986,14 +1042,13 @@ export default function App() {
 
             <div className="hint-block">
               <div className="hint-line">
-                <b>拖文本标记</b>：按逆映射修改当前地图的两个坐标。
+                <b>拖空白区域</b>：用四元数旋转球面并实时重算球极投影，可无限向任意方向拖动。
               </div>
               <div className="hint-line">
-                <b>拖访问锚点</b>：设置 agent 的 canvas 坐标；点击锚点会切换到它查看的两个
-                维度。
+                <b>拖文本 / 锚点</b>：按当前视角的逆球极投影直接反算映射坐标。
               </div>
               <div className="hint-line">
-                <b>更多维度</b>：不映射为坐标，只在文本面板与锚点召回列表里显示数值。
+                <b>更多维度</b>：不进入坐标映射，只在右侧面板与召回列表里以数值显示。
               </div>
             </div>
 
@@ -1074,11 +1129,25 @@ export default function App() {
               })}
             </div>
             <p className="micro-note">
-              当前地图映射：{axisDimX.name}（X） × {axisDimY.name}（Y）。
+              当前映射：{axisDimX.name}（X） × {axisDimY.name}（Y）。
               拖动地图上的文本标记会反向修改这两个坐标；其余维度不进入坐标，只在这里显示数值。
             </p>
 
             <div className="danger-row">
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  focusSpherePoint(
+                    pairToSphere(
+                      getValue(selectedText, state.view.dimX),
+                      getValue(selectedText, state.view.dimY),
+                    ),
+                  )
+                }
+              >
+                <Compass size={14} /> 居中查看
+              </button>
               <button
                 type="button"
                 className="btn danger"
@@ -1104,13 +1173,13 @@ export default function App() {
               />
             </label>
             <div className="meta-line">
-              锚点坐标 <b>{Math.round(selectedAgent.x)}, {Math.round(selectedAgent.y)}</b>{' '}
-              · 拖动地图上的小球锚点可修改
+              锚点坐标 <b>{formatValue(selectedAgent.a)}, {formatValue(selectedAgent.b)}</b>{' '}
+              · 拖动地图上的小锚点可反算修改
             </div>
 
             <div className="section-title">
               <span>该 agent 查看的坐标（仅 2 个）</span>
-              <span className="section-meta">2D 投影</span>
+              <span className="section-meta">球极投影</span>
             </div>
             <div className="map-select-grid">
               <label className="field compact">
@@ -1145,14 +1214,14 @@ export default function App() {
               </label>
             </div>
             <p className="micro-note">
-              选中该 agent 时，2D 地图会切到它查看的这两个坐标。其余{' '}
+              选中该 agent 时，画布切到它查看的这两个坐标。其余{' '}
               {Math.max(0, state.dimensions.length - 2)} 个维度不映射为坐标，在下面每条召回里以数值显示。
             </p>
 
             <div className="section-title">
               <span>锚点召回</span>
               <span className="section-meta">
-                {recallRows.length} 条 · 地图距离由近到远
+                {recallRows.length} 条 · 球面角距由近到远
               </span>
             </div>
             <div className="recall-list">
@@ -1172,9 +1241,10 @@ export default function App() {
                     type="button"
                     key={row.text.id}
                     className={`recall-row${isHighlighted ? ' is-highlighted' : ''}`}
-                    onClick={() =>
-                      setSelection({ kind: 'text', id: row.text.id })
-                    }
+                    onClick={() => {
+                      setSelection({ kind: 'text', id: row.text.id });
+                      focusSpherePoint(row.sphere);
+                    }}
                     onPointerEnter={() => setHoverTextId(row.text.id)}
                     onPointerLeave={() => setHoverTextId(null)}
                   >
@@ -1186,19 +1256,19 @@ export default function App() {
                         {row.text.title || '未命名文本'}
                       </span>
                       <span className="recall-score">
-                        距离 {Math.round(row.distance)}
+                        {row.distance.toFixed(2)} rad
                       </span>
                     </div>
                     <div className="recall-pair">
                       <span>
                         <i style={{ background: axisDimX.color }} />
-                        {axisDimX.name} {formatValue(row.point.a)}
+                        {axisDimX.name} {formatValue(row.a)}
                       </span>
                       <span>
                         <i style={{ background: axisDimY.color }} />
-                        {axisDimY.name} {formatValue(row.point.b)}
+                        {axisDimY.name} {formatValue(row.b)}
                       </span>
-                      {row.point.atInfinity && (
+                      {row.atInfinity && (
                         <span className="recall-infinity-tag">无穷远点</span>
                       )}
                     </div>
@@ -1258,8 +1328,7 @@ export default function App() {
               </button>
             </div>
             <p className="modal-note">
-              每个文本默认拥有所有维度（缺省为 0）。地图每次只把其中两个维度映射成 2D
-              坐标；更多维度只显示数值，不映射。
+              每个文本默认拥有所有维度（缺省为 0）。画布每次只把其中两个维度球极化映射到 2D 平面；更多维度只显示数值，不映射。
             </p>
             <div className="dim-manage-list">
               {state.dimensions.map((dim) => (

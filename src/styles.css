@@ -65,37 +65,15 @@ body.is-dragging * {
   overflow: hidden;
   cursor: grab;
   touch-action: none;
-  background:
-    radial-gradient(ellipse 900px 680px at 36% 42%, rgba(68, 82, 77, 0.2), transparent 68%),
-    radial-gradient(ellipse 780px 600px at 78% 78%, rgba(45, 55, 56, 0.16), transparent 70%),
-    #0a0d0d;
+  background: #0b0e0e;
 }
 
-.world {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 0;
-  height: 0;
-  transform-origin: 0 0;
-  will-change: transform;
-}
-
-/* ---------- 2D map chart ---------- */
-
-.map-chart {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 0;
-  height: 0;
-  z-index: 4;
-}
+/* ---------- fullscreen projected map ---------- */
 
 .map-svg {
   position: absolute;
+  inset: 0;
   display: block;
-  overflow: visible;
   pointer-events: none;
 }
 
@@ -110,101 +88,46 @@ body.is-dragging * {
   touch-action: none;
 }
 
-.marker-inner,
-.anchor-inner {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 0;
-  height: 0;
-  transform-origin: 0 0;
-}
-
-.marker-halo {
-  position: absolute;
-  left: -17px;
-  top: -17px;
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  opacity: 0.2;
-  filter: blur(4px);
-  pointer-events: none;
-  transition:
-    opacity 0.16s ease,
-    transform 0.16s ease;
-}
-
 .marker-dot {
   position: absolute;
-  left: -6px;
-  top: -6px;
-  width: 12px;
-  height: 12px;
+  left: -5px;
+  top: -5px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
-  border: 1.5px solid rgba(10, 13, 13, 0.92);
-  box-shadow: 0 0 0 2px rgba(16, 21, 20, 0.5);
+  border: 1.5px solid #0b0e0e;
   cursor: grab;
-  transition:
-    transform 0.15s ease,
-    box-shadow 0.15s ease;
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
 }
 
 .map-text-marker:hover .marker-dot,
 .map-text-marker.is-highlighted .marker-dot {
-  transform: scale(1.18);
-}
-
-.map-text-marker.is-highlighted .marker-halo {
-  opacity: 0.18;
-  transform: scale(1.1);
+  transform: scale(1.2);
 }
 
 .map-text-marker.is-selected .marker-dot {
-  transform: scale(1.3);
-  box-shadow:
-    0 0 0 2px #dde5e1,
-    0 0 0 4px rgba(190, 204, 198, 0.18);
-}
-
-.map-text-marker.is-selected .marker-halo {
-  opacity: 0.24;
-  transform: scale(1.35);
+  transform: scale(1.28);
+  box-shadow: 0 0 0 2px #dde5e1;
 }
 
 .marker-label {
   position: absolute;
-  left: 16px;
-  top: -22px;
-  min-width: 136px;
-  max-width: 232px;
-  padding: 7px 11px;
-  border-radius: 8px;
+  left: 12px;
+  top: -20px;
+  min-width: 124px;
+  max-width: 224px;
+  padding: 6px 10px;
+  border-radius: 7px;
   background: rgba(14, 18, 18, 0.94);
-  border: 1px solid rgba(205, 217, 211, 0.24);
+  border: 1px solid rgba(205, 217, 211, 0.22);
   white-space: nowrap;
   cursor: grab;
-  transition:
-    border-color 0.15s ease,
-    background 0.15s ease;
+  transition: border-color 0.14s ease, background 0.14s ease;
 }
 
 .marker-label.pos-left {
   left: auto;
-  right: 16px;
-}
-
-.marker-label.pos-below {
-  left: 0;
-  top: 20px;
-  transform: translateX(-50%);
-}
-
-.marker-label.pos-above {
-  left: 0;
-  top: auto;
-  bottom: 21px;
-  transform: translateX(-50%);
+  right: 12px;
 }
 
 .map-text-marker:hover .marker-label,
@@ -214,12 +137,12 @@ body.is-dragging * {
 }
 
 .map-text-marker.is-selected .marker-label {
-  border-color: rgba(226, 235, 231, 0.74);
+  border-color: rgba(226, 235, 231, 0.72);
   background: rgba(25, 31, 29, 0.98);
 }
 
 .marker-title {
-  max-width: 208px;
+  max-width: 202px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -230,8 +153,8 @@ body.is-dragging * {
 }
 
 .marker-meta {
-  max-width: 208px;
-  margin-top: 3px;
+  max-width: 202px;
+  margin-top: 2px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -241,7 +164,7 @@ body.is-dragging * {
   font-variant-numeric: tabular-nums;
 }
 
-/* ---------- agent access anchor (small orb) ---------- */
+/* ---------- agent access anchor (compact 11px orb) ---------- */
 
 .anchor-wrap {
   position: absolute;
@@ -254,92 +177,60 @@ body.is-dragging * {
 
 .anchor-hit {
   position: absolute;
-  left: -17px;
-  top: -17px;
-  width: 34px;
-  height: 34px;
+  left: -14px;
+  top: -14px;
+  width: 28px;
+  height: 28px;
   border-radius: 50%;
   cursor: grab;
 }
 
 .anchor-orb {
   position: absolute;
-  left: -8px;
-  top: -8px;
-  width: 16px;
-  height: 16px;
+  left: -5.5px;
+  top: -5.5px;
+  width: 11px;
+  height: 11px;
   border-radius: 50%;
-  border: 1px solid rgba(226, 235, 231, 0.74);
-  background: radial-gradient(
-    circle at 34% 28%,
-    #f4f7f6 0%,
-    #c1cdc7 22%,
-    #72857e 52%,
-    #2f3d39 80%,
-    #141b19 100%
-  );
-  box-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.55),
-    inset -2px -2px 4px rgba(0, 0, 0, 0.28);
+  border: 1.5px solid #e4ece8;
+  background: #4e635c;
   pointer-events: none;
-  transition:
-    transform 0.15s ease,
-    box-shadow 0.15s ease;
-}
-
-.anchor-inner::after {
-  content: '';
-  position: absolute;
-  left: -14px;
-  top: -14px;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  border: 1px solid transparent;
-  pointer-events: none;
-  transition:
-    border-color 0.15s ease,
-    box-shadow 0.15s ease;
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
 }
 
 .anchor-wrap:hover .anchor-orb {
-  transform: scale(1.12);
+  transform: scale(1.16);
 }
 
 .anchor-wrap.is-selected .anchor-orb {
-  transform: scale(1.16);
-  box-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.55),
-    inset -2px -2px 4px rgba(0, 0, 0, 0.26);
-}
-
-.anchor-wrap.is-selected .anchor-inner::after {
-  border-color: rgba(216, 228, 222, 0.58);
+  transform: scale(1.22);
+  background: #8aa39a;
+  box-shadow: 0 0 0 2px rgba(226, 235, 231, 0.45);
 }
 
 .anchor-label {
   position: absolute;
   left: 0;
-  top: 15px;
+  top: 11px;
   transform: translateX(-50%);
   display: flex;
   align-items: baseline;
   gap: 6px;
-  padding: 4px 8px;
-  border-radius: 6px;
-  background: rgba(14, 18, 18, 0.9);
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: rgba(14, 18, 18, 0.92);
   border: 1px solid rgba(205, 217, 211, 0.22);
   white-space: nowrap;
   cursor: grab;
-  transition: border-color 0.15s ease;
+  transition: border-color 0.14s ease;
 }
 
 .anchor-wrap.is-selected .anchor-label {
-  border-color: rgba(216, 228, 222, 0.54);
+  border-color: rgba(216, 228, 222, 0.56);
 }
 
 .anchor-name {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   color: #edf2ef;
 }
@@ -355,14 +246,14 @@ body.is-dragging * {
 
 .topbar {
   position: absolute;
-  top: 20px;
-  left: 22px;
-  right: 408px;
+  top: 18px;
+  left: 20px;
+  right: 404px;
   z-index: 55;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
   pointer-events: none;
 }
 
@@ -375,17 +266,17 @@ body.is-dragging * {
 .brand {
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 8px 12px 8px 9px;
+  gap: 10px;
+  padding: 7px 12px 7px 9px;
   border-radius: 10px;
-  background: rgba(17, 21, 21, 0.88);
+  background: rgba(17, 21, 21, 0.9);
   border: 1px solid var(--line);
 }
 
 .brand-mark {
   position: relative;
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   flex: none;
   border-radius: 50%;
   border: 1px solid rgba(202, 214, 208, 0.3);
@@ -401,17 +292,16 @@ body.is-dragging * {
 
 .brand h1 {
   margin: 0;
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: 0.01em;
   color: var(--text);
 }
 
 .brand p {
-  margin: 3px 0 0;
-  font-size: 12px;
+  margin: 2px 0 0;
+  font-size: 11.5px;
   color: var(--muted);
-  letter-spacing: 0.01em;
 }
 
 .topbar-right {
@@ -428,7 +318,7 @@ body.is-dragging * {
   gap: 6px;
   padding: 4px;
   border-radius: 9px;
-  background: rgba(17, 21, 21, 0.9);
+  background: rgba(17, 21, 21, 0.92);
   border: 1px solid var(--line);
 }
 
@@ -457,7 +347,7 @@ body.is-dragging * {
   border-radius: 6px;
   outline: none;
   background: #111615;
-  padding: 5px 6px;
+  padding: 4px 6px;
   color: var(--text);
   font-size: 13px;
   font-weight: 550;
@@ -478,7 +368,7 @@ body.is-dragging * {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 9px 13px;
+  padding: 8px 12px;
   border-radius: 8px;
   border: 1px solid rgba(205, 217, 211, 0.22);
   background: rgba(22, 28, 27, 0.92);
@@ -488,10 +378,7 @@ body.is-dragging * {
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition:
-    background 0.15s ease,
-    border-color 0.15s ease,
-    color 0.15s ease;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .btn:hover {
@@ -635,7 +522,8 @@ body.is-dragging * {
 }
 
 .formula-key {
-  width: 16px;
+  width: 36px;
+  flex-shrink: 0;
   color: #bccac4;
   font-weight: 600;
 }
@@ -645,7 +533,9 @@ body.is-dragging * {
   background: none;
   color: #e4eae7;
   font-family: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
-  font-size: 12.5px;
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
 }
 
 .formula-foot {
@@ -706,9 +596,7 @@ body.is-dragging * {
   color: #d3dcd8;
   text-align: left;
   cursor: pointer;
-  transition:
-    border-color 0.15s ease,
-    background 0.15s ease;
+  transition: border-color 0.14s ease, background 0.14s ease;
 }
 
 .anchor-list-row:hover {
@@ -810,8 +698,7 @@ body.is-dragging * {
   font-size: 14px;
   line-height: 1.5;
   outline: none;
-  transition:
-    border-color 0.15s ease;
+  transition: border-color 0.14s ease;
 }
 
 .field textarea {
@@ -972,6 +859,7 @@ body.is-dragging * {
 
 .danger-row {
   display: flex;
+  gap: 8px;
   margin-top: 16px;
 }
 
@@ -1012,9 +900,7 @@ body.is-dragging * {
   background: rgba(24, 29, 28, 0.62);
   text-align: left;
   cursor: pointer;
-  transition:
-    border-color 0.15s ease,
-    background 0.15s ease;
+  transition: border-color 0.14s ease, background 0.14s ease;
 }
 
 .recall-row:hover,
@@ -1127,10 +1013,7 @@ body.is-dragging * {
   background: rgba(24, 29, 28, 0.72);
   color: #b6c2bc;
   cursor: pointer;
-  transition:
-    border-color 0.15s ease,
-    color 0.15s ease,
-    background 0.15s ease;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
 }
 
 .icon-btn:hover {
@@ -1148,49 +1031,16 @@ body.is-dragging * {
   cursor: not-allowed;
 }
 
-/* ---------- floating map legend ---------- */
-
-.map-legend {
-  position: absolute;
-  left: 22px;
-  bottom: 42px;
-  z-index: 58;
-  width: min(440px, calc(100vw - 48px));
-  padding: 12px 14px;
-  border-radius: 10px;
-  background: rgba(16, 20, 20, 0.9);
-  border: 1px solid var(--line);
-}
-
-.legend-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: #e2eae6;
-  letter-spacing: 0.02em;
-}
-
-.legend-formula {
-  margin-top: 6px;
-  font-family: ui-monospace, "SF Mono", Consolas, monospace;
-  font-size: 12px;
-  color: #bdcac4;
-}
-
-.legend-note {
-  margin-top: 5px;
-  font-size: 11.5px;
-  line-height: 1.55;
-  color: #a5b2ac;
-}
+/* ---------- subtle bottom hint ---------- */
 
 .canvas-hint {
   position: absolute;
-  left: 24px;
+  left: 22px;
   bottom: 16px;
   z-index: 45;
   pointer-events: none;
   font-size: 12px;
-  color: rgba(202, 214, 208, 0.82);
+  color: rgba(196, 210, 203, 0.76);
 }
 
 /* ---------- modal ---------- */
@@ -1316,11 +1166,5 @@ body.is-dragging * {
     bottom: 10px;
     width: auto;
     height: min(46vh, 420px);
-  }
-
-  .map-legend {
-    left: 12px;
-    bottom: calc(min(46vh, 420px) + 24px);
-    max-width: calc(100vw - 24px);
   }
 }

@@ -13,14 +13,14 @@ export type TextItem = {
 };
 
 /**
- * Agents are not canvas nodes. Each one is only an access anchor (a pin with
- * an orb) placed at a canvas coordinate on the shared 2D map.
+ * Agents are not canvas nodes. Each one is only a compact access anchor
+ * (a small orb/pin) stored in the coordinate space of its mapped dimension pair.
  */
 export type AgentAnchor = {
   id: string;
   name: string;
-  x: number;
-  y: number;
+  a: number;
+  b: number;
   dimX: string;
   dimY: string;
 };
@@ -34,7 +34,7 @@ export type CanvasState = {
   dimensions: Dimension[];
   texts: TextItem[];
   agents: AgentAnchor[];
-  /** The ONE pair of coordinates currently mapped onto the 2D map. */
+  /** The ONE pair of coordinates currently mapped onto the 2D projection. */
   view: ViewDims;
 };
 
@@ -43,26 +43,58 @@ export type Selection =
   | { kind: 'agent'; id: string }
   | null;
 
-export type Viewport = {
+export type Vec3 = {
   x: number;
   y: number;
+  z: number;
+};
+
+export type Quat = {
+  w: number;
+  x: number;
+  y: number;
+  z: number;
+};
+
+/**
+ * Camera state for the dynamic Riemann-sphere stereographic projection.
+ * Dragging rotates the sphere quaternion `q`; zooming changes focal scale `zoom`.
+ */
+export type Camera = {
+  q: Quat;
   zoom: number;
 };
 
-export type Projection = {
-  magnitude: number;
-  rho: number;
-  angle: number;
-  atInfinity: boolean;
-  /** Offset in world px relative to the map origin (screen y is down). */
-  dx: number;
-  dy: number;
+export type ViewportMetrics = {
+  width: number;
+  height: number;
+  cx: number;
+  cy: number;
+  baseScale: number;
 };
 
-export const STORAGE_KEY = 'text-recall-map-v1';
-export const MAP_RADIUS = 410;
-export const MIN_ZOOM = 0.35;
-export const MAX_ZOOM = 2.6;
+export type ScreenProjection = {
+  sphere: Vec3;
+  rotated: Vec3;
+  x: number;
+  y: number;
+  visible: boolean;
+};
+
+export type PairProjection = ScreenProjection & {
+  magnitude: number;
+  atInfinity: boolean;
+};
+
+export const STORAGE_KEY = 'text-recall-map-v2';
+export const SPHERE_SCALE = 1;
+export const BASE_FOCAL_SCALE = 300;
+export const MIN_ZOOM = 0.25;
+export const MAX_ZOOM = 8;
+export const MAX_COORDINATE = 100000;
+export const BACK_POLE_CLIP_Z = 0.985;
+
+export const IDENTITY_QUAT: Quat = { w: 1, x: 0, y: 0, z: 0 };
 
 export const DIMENSION_COLORS = [
   '#9db3ac',
@@ -131,64 +163,272 @@ export function formatValue(value: number): string {
   return String(Number(rounded.toFixed(3)));
 }
 
-/**
- * Spherical-polar map for ONE pair of coordinates (a, b) on the shared 2D map.
- *
- *   m = sqrt(a² + b²)
- *   rho = R / (1 + m)      →  large |v| (both signs) collapses to the origin
- *   angle = atan2(b, a)    →  direction preserved; sign flip goes opposite
- *   (a, b) = (0, 0)        →  the designated infinity point on the map rim
- *
- * Only two coordinates are ever projected. All other dimensions stay numeric.
- */
-export function projectPair(a: number, b: number, radius: number): Projection {
-  const safeA = Number.isFinite(a) ? a : 0;
-  const safeB = Number.isFinite(b) ? b : 0;
-  const magnitude = Math.hypot(safeA, safeB);
+/* ---------- 3D vector & quaternion math ---------- */
 
-  if (magnitude < 1e-12) {
-    return {
-      magnitude: 0,
-      rho: 1,
-      angle: Math.PI / 2,
-      atInfinity: true,
-      dx: 0,
-      dy: -radius,
-    };
-  }
+export function dotVec3(a: Vec3, b: Vec3): number {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
 
-  const rho = 1 / (1 + magnitude);
-  const angle = Math.atan2(safeB, safeA);
+export function normalizeQuat(q: Quat): Quat {
+  const len = Math.hypot(q.w, q.x, q.y, q.z);
+  if (!Number.isFinite(len) || len < 1e-12) return { ...IDENTITY_QUAT };
+  return { w: q.w / len, x: q.x / len, y: q.y / len, z: q.z / len };
+}
+
+export function mulQuat(a: Quat, b: Quat): Quat {
   return {
-    magnitude,
-    rho,
-    angle,
-    atInfinity: false,
-    dx: radius * rho * Math.cos(angle),
-    dy: -radius * rho * Math.sin(angle),
+    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+  };
+}
+
+export function conjugateQuat(q: Quat): Quat {
+  return { w: q.w, x: -q.x, y: -q.y, z: -q.z };
+}
+
+export function quatFromAxisAngle(axis: Vec3, angleRad: number): Quat {
+  const len = Math.hypot(axis.x, axis.y, axis.z);
+  if (len < 1e-12 || Math.abs(angleRad) < 1e-12) return { ...IDENTITY_QUAT };
+  const half = angleRad * 0.5;
+  const s = Math.sin(half) / len;
+  return normalizeQuat({
+    w: Math.cos(half),
+    x: axis.x * s,
+    y: axis.y * s,
+    z: axis.z * s,
+  });
+}
+
+export function rotateVec3(v: Vec3, q: Quat): Vec3 {
+  const tx = 2 * (q.y * v.z - q.z * v.y);
+  const ty = 2 * (q.z * v.x - q.x * v.z);
+  const tz = 2 * (q.x * v.y - q.y * v.x);
+  return {
+    x: v.x + q.w * tx + (q.y * tz - q.z * ty),
+    y: v.y + q.w * ty + (q.z * tx - q.x * tz),
+    z: v.z + q.w * tz + (q.x * ty - q.y * tx),
+  };
+}
+
+export function rotateVec3Inv(v: Vec3, q: Quat): Vec3 {
+  return rotateVec3(v, conjugateQuat(q));
+}
+
+/**
+ * Applies a screen-space pointer drag (dx, dy in px) as a 3D rotation of the
+ * Riemann sphere. At the viewport center, the sphere tracks the cursor 1:1.
+ */
+export function rotateCameraByDrag(
+  camera: Camera,
+  dx: number,
+  dy: number,
+  baseScale: number,
+): Camera {
+  const dist = Math.hypot(dx, dy);
+  const focal = baseScale * camera.zoom;
+  if (!Number.isFinite(dist) || dist < 1e-6 || focal <= 0) return camera;
+  const angle = (2 * dist) / focal;
+  const axis: Vec3 = { x: -dy / dist, y: -dx / dist, z: 0 };
+  const deltaQ = quatFromAxisAngle(axis, angle);
+  return {
+    ...camera,
+    q: normalizeQuat(mulQuat(deltaQ, camera.q)),
   };
 }
 
 /**
- * Inverse of projectPair, used while dragging a text marker on the 2D map.
- * The outer rim is reserved for the infinity point (0, 0).
+ * Returns a camera whose rotation places the given unit sphere point `target`
+ * at the screen center (0, 0, -1).
  */
-export function inversePair(dx: number, dy: number, radius: number): { a: number; b: number } {
-  if (!Number.isFinite(dx) || !Number.isFinite(dy) || radius <= 0) {
+export function cameraLookingAt(target: Vec3, zoom = 1): Camera {
+  const len = Math.hypot(target.x, target.y, target.z);
+  if (len < 1e-12) return { q: { ...IDENTITY_QUAT }, zoom: clampZoom(zoom) };
+  const p: Vec3 = { x: target.x / len, y: target.y / len, z: target.z / len };
+  const d = -p.z; // dot(p, (0, 0, -1))
+  if (d > 1 - 1e-6) {
+    return { q: { ...IDENTITY_QUAT }, zoom: clampZoom(zoom) };
+  }
+  if (d < -1 + 1e-6) {
+    return { q: { w: 0, x: 0, y: 1, z: 0 }, zoom: clampZoom(zoom) };
+  }
+  // cross(p, (0, 0, -1)) = (-p.y, p.x, 0)
+  const q = normalizeQuat({ w: 1 + d, x: -p.y, y: p.x, z: 0 });
+  return { q, zoom: clampZoom(zoom) };
+}
+
+export function createInitialCamera(): Camera {
+  return { q: { ...IDENTITY_QUAT }, zoom: 1 };
+}
+
+/* ---------- Riemann-sphere stereographic projection ---------- */
+
+/**
+ * Step 1: Inverse-stereographic mapping of ONE pair (a, b) onto the unit sphere S².
+ *
+ *   u = a / s,  v = b / s,  r² = u² + v²
+ *   P = ( 2u / (1 + r²),  2v / (1 + r²),  (1 - r²) / (1 + r²) )
+ *
+ * - (0, 0)  -> North pole (0, 0, +1)  [point at infinity ∞]
+ * - ±large  -> South pole (0, 0, -1)  [origin of the default stereographic view]
+ * - azimuth atan2(b, a) is preserved on every parallel
+ */
+export function pairToSphere(a: number, b: number, scale = SPHERE_SCALE): Vec3 {
+  const safeA = Number.isFinite(a) ? a : 0;
+  const safeB = Number.isFinite(b) ? b : 0;
+  const u = safeA / scale;
+  const v = safeB / scale;
+  const r2 = u * u + v * v;
+  if (!Number.isFinite(r2)) return { x: 0, y: 0, z: -1 };
+  if (r2 < 1e-24) return { x: 0, y: 0, z: 1 };
+  const denom = 1 + r2;
+  return {
+    x: (2 * u) / denom,
+    y: (2 * v) / denom,
+    z: (1 - r2) / denom,
+  };
+}
+
+/**
+ * Inverse of pairToSphere: recovers (a, b) from a unit sphere point P.
+ */
+export function sphereToPair(p: Vec3, scale = SPHERE_SCALE): { a: number; b: number } {
+  const len = Math.hypot(p.x, p.y, p.z);
+  if (!Number.isFinite(len) || len < 1e-12) return { a: 0, b: 0 };
+  const x = p.x / len;
+  const y = p.y / len;
+  const z = p.z / len;
+
+  if (1 - z < 1e-9) return { a: 0, b: 0 };
+
+  const denom = 1 + z;
+  if (denom < 1e-10) {
+    const angle = Math.atan2(y, x);
+    return {
+      a: roundValue(MAX_COORDINATE * Math.cos(angle)),
+      b: roundValue(MAX_COORDINATE * Math.sin(angle)),
+    };
+  }
+
+  const rawA = (scale * x) / denom;
+  const rawB = (scale * y) / denom;
+  const mag = Math.hypot(rawA, rawB);
+  if (mag > MAX_COORDINATE) {
+    const ratio = MAX_COORDINATE / mag;
+    return {
+      a: roundValue(rawA * ratio),
+      b: roundValue(rawB * ratio),
+    };
+  }
+  return { a: roundValue(rawA), b: roundValue(rawB) };
+}
+
+/**
+ * Step 2: Rotates a sphere point by the current camera quaternion and applies
+ * stereographic projection from the view's antipodal pole (0, 0, +1) onto the
+ * 2D screen centered at (cx, cy).
+ */
+export function projectSphereToScreen(
+  p: Vec3,
+  camera: Camera,
+  metrics: ViewportMetrics,
+): ScreenProjection {
+  const rotated = rotateVec3(p, camera.q);
+  const denom = 1 - rotated.z;
+  if (rotated.z >= BACK_POLE_CLIP_Z || denom < 1e-6) {
+    return {
+      sphere: p,
+      rotated,
+      x: metrics.cx,
+      y: metrics.cy,
+      visible: false,
+    };
+  }
+  const focal = metrics.baseScale * camera.zoom;
+  const x = metrics.cx + focal * (rotated.x / denom);
+  const y = metrics.cy - focal * (rotated.y / denom);
+  const margin = Math.max(metrics.width, metrics.height) * 1.4;
+  const visible =
+    Number.isFinite(x) &&
+    Number.isFinite(y) &&
+    x >= -margin &&
+    x <= metrics.width + margin &&
+    y >= -margin &&
+    y <= metrics.height + margin;
+  return { sphere: p, rotated, x, y, visible };
+}
+
+/**
+ * Inverse of projectSphereToScreen: unprojects a 2D screen coordinate back onto
+ * the unit sphere S² in data coordinates.
+ */
+export function unprojectScreenToSphere(
+  screenX: number,
+  screenY: number,
+  camera: Camera,
+  metrics: ViewportMetrics,
+): Vec3 {
+  const focal = metrics.baseScale * camera.zoom;
+  if (!Number.isFinite(screenX) || !Number.isFinite(screenY) || focal <= 0) {
+    return { x: 0, y: 0, z: -1 };
+  }
+  const px = (screenX - metrics.cx) / focal;
+  const py = -(screenY - metrics.cy) / focal;
+  const rho2 = px * px + py * py;
+  const denom = 1 + rho2;
+  const rotated: Vec3 = {
+    x: (2 * px) / denom,
+    y: (2 * py) / denom,
+    z: (rho2 - 1) / denom,
+  };
+  return rotateVec3Inv(rotated, camera.q);
+}
+
+/**
+ * Full forward projection: (a, b) -> Riemann sphere -> rotated stereographic 2D screen.
+ */
+export function projectPair(
+  a: number,
+  b: number,
+  camera: Camera,
+  metrics: ViewportMetrics,
+): PairProjection {
+  const safeA = Number.isFinite(a) ? a : 0;
+  const safeB = Number.isFinite(b) ? b : 0;
+  const magnitude = Math.hypot(safeA, safeB);
+  const atInfinity = magnitude < 1e-12;
+  const sphere = pairToSphere(safeA, safeB);
+  const screen = projectSphereToScreen(sphere, camera, metrics);
+  return {
+    ...screen,
+    magnitude,
+    atInfinity,
+  };
+}
+
+/**
+ * Full inverse projection: 2D screen coordinate -> Riemann sphere -> (a, b).
+ */
+export function inversePair(
+  screenX: number,
+  screenY: number,
+  camera: Camera,
+  metrics: ViewportMetrics,
+): { a: number; b: number } {
+  const sphere = unprojectScreenToSphere(screenX, screenY, camera, metrics);
+  // Snap cleanly to (0, 0) when dragging directly onto the visible ∞ pole.
+  if (1 - sphere.z < 1e-4) {
     return { a: 0, b: 0 };
   }
-  const distance = Math.hypot(dx, dy);
-  const rho = distance / radius;
+  return sphereToPair(sphere);
+}
 
-  if (rho >= 0.985) return { a: 0, b: 0 };
-
-  const safeRho = clamp(rho, 0.012, 0.985);
-  const magnitude = 1 / safeRho - 1;
-  const angle = Math.atan2(-dy, dx);
-  return {
-    a: roundValue(magnitude * Math.cos(angle)),
-    b: roundValue(magnitude * Math.sin(angle)),
-  };
+/**
+ * Great-circle angular distance (in radians, 0..π) between two unit sphere points.
+ */
+export function sphericalDistance(p1: Vec3, p2: Vec3): number {
+  return Math.acos(clamp(dotVec3(p1, p2), -1, 1));
 }
 
 export function markerColorForText(textId: string): string {
@@ -199,16 +439,22 @@ export function markerColorForText(textId: string): string {
   return TEXT_MARKER_COLORS[hash % TEXT_MARKER_COLORS.length];
 }
 
-export type TextMapPoint = Projection & {
+export type TextMapPoint = PairProjection & {
   text: TextItem;
   a: number;
   b: number;
 };
 
-export function projectText(text: TextItem, dimX: string, dimY: string): TextMapPoint {
+export function projectText(
+  text: TextItem,
+  dimX: string,
+  dimY: string,
+  camera: Camera,
+  metrics: ViewportMetrics,
+): TextMapPoint {
   const a = getValue(text, dimX);
   const b = getValue(text, dimY);
-  return { text, a, b, ...projectPair(a, b, MAP_RADIUS) };
+  return { text, a, b, ...projectPair(a, b, camera, metrics) };
 }
 
 export function createDefaultState(): CanvasState {
@@ -224,11 +470,11 @@ export function createDefaultState(): CanvasState {
     {
       id: 'text-vector',
       title: '向量召回笔记',
-      body: '两个坐标做球极投影，其余维度只做数值检查。',
+      body: '先将选中的两个维度球极化到黎曼球，再随拖动视角实时球极投影到 2D 平面。',
       createdAt: 1,
       values: {
-        'dim-semantic': 8.5,
-        'dim-time': 3.2,
+        'dim-semantic': 3.2,
+        'dim-time': 1.4,
         'dim-mood': 0,
         'dim-link': 2.1,
         'dim-source': 1.2,
@@ -236,12 +482,12 @@ export function createDefaultState(): CanvasState {
     },
     {
       id: 'text-polar',
-      title: '极坐标与反转',
-      body: '把 (x, y) 变成 (ρ, θ)；坐标轴翻转时方向也翻转。',
+      title: '反向象限样本',
+      body: '正负号决定方位角 atan2(b, a)，符号翻转落在原点另一侧。',
       createdAt: 2,
       values: {
-        'dim-semantic': -6.4,
-        'dim-time': 2,
+        'dim-semantic': -2.8,
+        'dim-time': 1.2,
         'dim-mood': 1.5,
         'dim-link': 0,
         'dim-source': -1.8,
@@ -250,7 +496,7 @@ export function createDefaultState(): CanvasState {
     {
       id: 'text-infinity',
       title: '无穷远点 ∞',
-      body: '映射的两个坐标同时为 0，落在 2D 地图的无穷远边界。',
+      body: '当前映射的两个维度都为 0，对应黎曼球北极 ∞；拖动画布或点右侧可旋转过去查看。',
       createdAt: 3,
       values: {
         'dim-semantic': 0,
@@ -262,8 +508,8 @@ export function createDefaultState(): CanvasState {
     },
     {
       id: 'text-collapse',
-      title: '大数坍缩点',
-      body: '同号、异号的大数都挤到地图原点附近。',
+      title: '大数汇聚点',
+      body: '正大数与负大数都会汇聚到南极，在默认球极投影下紧贴屏幕中心原点。',
       createdAt: 4,
       values: {
         'dim-semantic': 240,
@@ -276,12 +522,12 @@ export function createDefaultState(): CanvasState {
     {
       id: 'text-slow',
       title: '微弱信号',
-      body: '很小但非零的坐标：贴近无穷远边界，仍留有一丝信号。',
+      body: '绝对值较小但非零的坐标远离原点，靠近无穷远点方向。',
       createdAt: 5,
       values: {
-        'dim-semantic': 0.06,
-        'dim-time': 0.08,
-        'dim-mood': 0.01,
+        'dim-semantic': 0.55,
+        'dim-time': -0.65,
+        'dim-mood': 0.25,
         'dim-link': 0,
         'dim-source': 0,
       },
@@ -289,11 +535,11 @@ export function createDefaultState(): CanvasState {
     {
       id: 'text-layout',
       title: '另一对维度',
-      body: '切换映射的两个坐标，同一批文本会在 2D 地图上重新排布。',
+      body: '切换顶栏 X/Y 维度后，同一批文本会按新的两维重新球极化排布。',
       createdAt: 6,
       values: {
-        'dim-semantic': -0.6,
-        'dim-time': 1.2,
+        'dim-semantic': -0.8,
+        'dim-time': 1.3,
         'dim-mood': -3.5,
         'dim-link': 4.8,
         'dim-source': 0.6,
@@ -305,16 +551,16 @@ export function createDefaultState(): CanvasState {
     {
       id: 'agent-a',
       name: '访问锚点 A',
-      x: 120,
-      y: 75,
+      a: 2.2,
+      b: 0.9,
       dimX: 'dim-semantic',
       dimY: 'dim-time',
     },
     {
       id: 'agent-b',
       name: '访问锚点 B',
-      x: -240,
-      y: 120,
+      a: -1.8,
+      b: 2.4,
       dimX: 'dim-mood',
       dimY: 'dim-link',
     },
@@ -334,7 +580,7 @@ export function createEmptyText(dimensions: Dimension[]): TextItem {
   return {
     id: nextId('text'),
     title: '新文本',
-    body: '在右侧写入内容，并给各个维度填值；0 表示无穷远点。',
+    body: '在右侧填写正文与各维度数值；0 对应无穷远点 ∞。',
     createdAt: Date.now(),
     values,
   };
@@ -342,8 +588,8 @@ export function createEmptyText(dimensions: Dimension[]): TextItem {
 
 export function createAgentAnchor(
   dimensions: Dimension[],
-  x: number,
-  y: number,
+  a: number,
+  b: number,
   existingCount: number,
   view: ViewDims,
 ): AgentAnchor {
@@ -357,8 +603,8 @@ export function createAgentAnchor(
   return {
     id: nextId('agent'),
     name: `访问锚点 ${letters[existingCount % letters.length]}`,
-    x,
-    y,
+    a: roundValue(a),
+    b: roundValue(b),
     dimX,
     dimY,
   };
@@ -374,23 +620,31 @@ export function ensureDistinctPair(dimensions: Dimension[], dimX: string, dimY: 
 
 export type AnchorRecallRow = {
   text: TextItem;
-  point: TextMapPoint;
+  a: number;
+  b: number;
+  atInfinity: boolean;
+  sphere: Vec3;
+  /** Great-circle angular distance in radians (0..π) on the Riemann sphere. */
   distance: number;
 };
 
 /**
- * Anchor recall is purely spatial on the 2D map: the closer a text marker is
- * to the agent's access anchor, the earlier it is recalled.
+ * Anchor recall is ordered by great-circle distance on the Riemann sphere
+ * between each text's mapped pair and the agent's anchor position.
  */
 export function computeAnchorRecall(state: CanvasState, agent: AgentAnchor): AnchorRecallRow[] {
+  const anchorSphere = pairToSphere(agent.a, agent.b);
   const rows: AnchorRecallRow[] = state.texts.map((text) => {
-    const point = projectText(text, state.view.dimX, state.view.dimY);
-    const distance = Math.hypot(point.dx - agent.x, point.dy - agent.y);
-    return { text, point, distance };
+    const a = getValue(text, state.view.dimX);
+    const b = getValue(text, state.view.dimY);
+    const sphere = pairToSphere(a, b);
+    const atInfinity = Math.hypot(a, b) < 1e-12;
+    const distance = sphericalDistance(sphere, anchorSphere);
+    return { text, a, b, atInfinity, sphere, distance };
   });
 
   rows.sort((left, right) => {
-    if (left.distance !== right.distance) return left.distance - right.distance;
+    if (Math.abs(left.distance - right.distance) > 1e-9) return left.distance - right.distance;
     const byTitle = left.text.title.localeCompare(right.text.title, 'zh-Hans-CN');
     if (byTitle !== 0) return byTitle;
     return left.text.id.localeCompare(right.text.id);
@@ -460,8 +714,8 @@ export function normalizeState(raw: unknown): CanvasState {
     agents.push({
       id: item.id,
       name: typeof item.name === 'string' && item.name.trim() ? item.name : '访问锚点',
-      x: typeof item.x === 'number' && Number.isFinite(item.x) ? item.x : 0,
-      y: typeof item.y === 'number' && Number.isFinite(item.y) ? item.y : 0,
+      a: typeof item.a === 'number' && Number.isFinite(item.a) ? roundValue(item.a) : 1,
+      b: typeof item.b === 'number' && Number.isFinite(item.b) ? roundValue(item.b) : 0,
       dimX: pair.dimX,
       dimY: pair.dimY,
     });
