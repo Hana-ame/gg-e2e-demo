@@ -793,13 +793,21 @@ function MapChart({
 
 const PIXEL_CELL = 2;
 
-/** Pixel/density field: every visible card is one pixel; overlap depth brightens the cell. */
+/**
+ * Pixel/density field with level of detail:
+ * - while moving or at overview zoom: draw a coarse subsample first;
+ * - once still and zoomed in: refine to every visible card at pixel resolution.
+ */
 function PixelFieldCanvas({
   projection,
   metrics,
+  zoom,
+  moving,
 }: {
   projection: { xs: Float64Array; ys: Float64Array; flags: Uint8Array };
   metrics: ViewportMetrics;
+  zoom: number;
+  moving: boolean;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const bufferRef = useRef<{
@@ -813,9 +821,9 @@ function PixelFieldCanvas({
   useLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const deviceW = Math.max(1, Math.round(metrics.width * dpr));
-    const deviceH = Math.max(1, Math.round(metrics.height * dpr));
+    const dpr = 1;
+    const deviceW = Math.max(1, Math.round(metrics.width));
+    const deviceH = Math.max(1, Math.round(metrics.height));
     if (canvas.width !== deviceW) canvas.width = deviceW;
     if (canvas.height !== deviceH) canvas.height = deviceH;
     const ctx = canvas.getContext('2d', { alpha: true });
@@ -823,8 +831,15 @@ function PixelFieldCanvas({
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, deviceW, deviceH);
 
-    const cols = Math.ceil(metrics.width / PIXEL_CELL);
-    const rows = Math.ceil(metrics.height / PIXEL_CELL);
+    const { xs, ys, flags } = projection;
+    const n = xs.length;
+    const refined = !moving && zoom >= 1.05;
+    const cell = moving ? 4 : refined ? PIXEL_CELL : 3;
+    const targetSamples = moving ? 650 : refined ? n : 2200;
+    const stride = refined ? 1 : Math.max(1, Math.ceil(n / targetSamples));
+
+    const cols = Math.ceil(metrics.width / cell);
+    const rows = Math.ceil(metrics.height / cell);
     const total = cols * rows;
     let buffer = bufferRef.current;
     if (!buffer || buffer.counts.length < total) {
@@ -837,28 +852,22 @@ function PixelFieldCanvas({
       };
       bufferRef.current = buffer;
     }
-    if (buffer.cols !== cols || buffer.rows !== rows) {
-      buffer.counts.fill(0);
-      buffer.touchedCount = 0;
-      buffer.cols = cols;
-      buffer.rows = rows;
-    }
     const counts = buffer.counts;
     const touched = buffer.touched;
     for (let t = 0; t < buffer.touchedCount; t += 1) counts[touched[t]] = 0;
     buffer.touchedCount = 0;
+    buffer.cols = cols;
+    buffer.rows = rows;
 
-    const { xs, ys, flags } = projection;
-    const n = xs.length;
     const width = metrics.width;
     const height = metrics.height;
-    for (let i = 0; i < n; i += 1) {
+    for (let i = 0; i < n; i += stride) {
       if ((flags[i] & 1) === 0) continue;
       const x = xs[i];
       const y = ys[i];
       if (x < 0 || x >= width || y < 0 || y >= height) continue;
-      const col = Math.floor(x / PIXEL_CELL);
-      const row = Math.floor(y / PIXEL_CELL);
+      const col = Math.floor(x / cell);
+      const row = Math.floor(y / cell);
       if (col < 0 || col >= cols || row < 0 || row >= rows) continue;
       const idx = row * cols + col;
       if (counts[idx] === 0) touched[buffer.touchedCount++] = idx;
@@ -869,10 +878,10 @@ function PixelFieldCanvas({
     const logMax = Math.log(80);
     for (let t = 0; t < buffer.touchedCount; t += 1) {
       const idx = touched[t];
-      const count = counts[idx];
+      const effectiveCount = counts[idx] * stride;
       const col = idx % cols;
       const row = (idx / cols) | 0;
-      const depth = Math.min(1, Math.log(count) / logMax);
+      const depth = Math.min(1, Math.log(effectiveCount) / logMax);
       // Low density: muted teal. High overlap: deeper/warmer and slightly larger.
       let r: number;
       let g: number;
@@ -888,12 +897,12 @@ function PixelFieldCanvas({
         g = Math.round(207 + (224 - 207) * k);
         b = Math.round(195 + (192 - 195) * k);
       }
-      const alpha = 0.55 + depth * 0.42;
+      const alpha = (moving ? 0.5 : 0.55) + depth * 0.42;
       ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
-      const size = count >= 24 ? PIXEL_CELL + 1 : PIXEL_CELL;
-      ctx.fillRect(col * PIXEL_CELL, row * PIXEL_CELL, size, size);
+      const size = effectiveCount >= 24 ? cell + 1 : cell;
+      ctx.fillRect(col * cell, row * cell, size, size);
     }
-  }, [projection, metrics]);
+  }, [projection, metrics, zoom, moving]);
 
   return (
     <canvas
@@ -1106,6 +1115,8 @@ export default function App() {
   const [wheelMoving, setWheelMoving] = useState(false);
   const frozenClustersRef = useRef<FrozenCluster[] | null>(null);
   const wheelTimerRef = useRef<number | null>(null);
+  const wheelFactorRef = useRef(1);
+  const wheelRafRef = useRef<number | null>(null);
   const [canvasSize, setCanvasSize] = useState<{ width: number; height: number }>(() => ({
     width: typeof window !== 'undefined' ? window.innerWidth : 1440,
     height: typeof window !== 'undefined' ? window.innerHeight : 900,
@@ -1710,6 +1721,17 @@ export default function App() {
     let lastX = startX;
     let lastY = startY;
     let moved = false;
+    let rafId: number | null = null;
+    let pendingDx = 0;
+    let pendingDy = 0;
+    const flushDrag = () => {
+      if (pendingDx === 0 && pendingDy === 0) return;
+      const dx = pendingDx;
+      const dy = pendingDy;
+      pendingDx = 0;
+      pendingDy = 0;
+      setCamera((current) => rotateCameraByDrag(current, dx, dy, metrics.baseScale));
+    };
 
     stopDragListeners(
       (moveEvent) => {
@@ -1722,10 +1744,23 @@ export default function App() {
         lastX = moveEvent.clientX;
         lastY = moveEvent.clientY;
         if (dx !== 0 || dy !== 0) {
-          setCamera((current) => rotateCameraByDrag(current, dx, dy, metrics.baseScale));
+          // Coalesce high-frequency mouse moves into one camera update per frame.
+          pendingDx += dx;
+          pendingDy += dy;
+          if (rafId === null) {
+            rafId = requestAnimationFrame(() => {
+              rafId = null;
+              flushDrag();
+            });
+          }
         }
       },
       (upEvent) => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        flushDrag();
         if (!moved && upEvent) {
           const pos = clientToCanvas(upEvent.clientX, upEvent.clientY);
           let bestIndex = -1;
@@ -1785,15 +1820,23 @@ export default function App() {
     event.preventDefault();
     const factor = Math.exp(-event.deltaY * 0.0012);
     setWheelMoving(true);
+    wheelFactorRef.current *= factor;
     if (wheelTimerRef.current !== null) window.clearTimeout(wheelTimerRef.current);
     wheelTimerRef.current = window.setTimeout(() => {
       wheelTimerRef.current = null;
       setWheelMoving(false);
     }, 160);
-    setCamera((current) => ({
-      ...current,
-      zoom: clampZoom(current.zoom * factor),
-    }));
+    if (wheelRafRef.current === null) {
+      wheelRafRef.current = requestAnimationFrame(() => {
+        wheelRafRef.current = null;
+        const pending = wheelFactorRef.current;
+        wheelFactorRef.current = 1;
+        setCamera((current) => ({
+          ...current,
+          zoom: clampZoom(current.zoom * pending),
+        }));
+      });
+    }
   };
 
   const startDragText = (event: ReactPointerEvent<HTMLDivElement>, text: TextItem) => {
@@ -1811,28 +1854,48 @@ export default function App() {
     const offsetX = startProj.x - startPointer.x;
     const offsetY = startProj.y - startPointer.y;
     const activeCamera = camera;
+    let rafId: number | null = null;
+    let pendingPair: { a: number; b: number } | null = null;
+    const flushTextDrag = () => {
+      if (!pendingPair) return;
+      const pair = pendingPair;
+      pendingPair = null;
+      setState((current) => {
+        const index = current.texts.findIndex((item) => item.id === text.id);
+        if (index < 0) return current;
+        const texts = current.texts.slice();
+        const existing = texts[index];
+        texts[index] = {
+          ...existing,
+          values: {
+            ...existing.values,
+            [dimX]: pair.a,
+            [dimY]: pair.b,
+          },
+        };
+        return { ...current, texts };
+      });
+    };
 
     stopDragListeners(
       (moveEvent) => {
         const pos = clientToCanvas(moveEvent.clientX, moveEvent.clientY);
-        const pair = inversePair(pos.x + offsetX, pos.y + offsetY, activeCamera, metrics);
-        setState((current) => ({
-          ...current,
-          texts: current.texts.map((item) =>
-            item.id === text.id
-              ? {
-                  ...item,
-                  values: {
-                    ...item.values,
-                    [dimX]: pair.a,
-                    [dimY]: pair.b,
-                  },
-                }
-              : item,
-          ),
-        }));
+        pendingPair = inversePair(pos.x + offsetX, pos.y + offsetY, activeCamera, metrics);
+        if (rafId === null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            flushTextDrag();
+          });
+        }
       },
-      () => setHoverTextId(null),
+      () => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        flushTextDrag();
+        setHoverTextId(null);
+      },
     );
   };
 
@@ -1856,19 +1919,39 @@ export default function App() {
     const offsetX = startProj.x - startPointer.x;
     const offsetY = startProj.y - startPointer.y;
     const activeCamera = camera;
+    let rafId: number | null = null;
+    let pendingPair: { a: number; b: number } | null = null;
+    const flushAnchorDrag = () => {
+      if (!pendingPair) return;
+      const pair = pendingPair;
+      pendingPair = null;
+      setState((current) => {
+        const index = current.agents.findIndex((item) => item.id === agent.id);
+        if (index < 0) return current;
+        const agents = current.agents.slice();
+        agents[index] = { ...agents[index], a: pair.a, b: pair.b };
+        return { ...current, agents };
+      });
+    };
 
     stopDragListeners(
       (moveEvent) => {
         const pos = clientToCanvas(moveEvent.clientX, moveEvent.clientY);
-        const pair = inversePair(pos.x + offsetX, pos.y + offsetY, activeCamera, metrics);
-        setState((current) => ({
-          ...current,
-          agents: current.agents.map((item) =>
-            item.id === agent.id ? { ...item, a: pair.a, b: pair.b } : item,
-          ),
-        }));
+        pendingPair = inversePair(pos.x + offsetX, pos.y + offsetY, activeCamera, metrics);
+        if (rafId === null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            flushAnchorDrag();
+          });
+        }
       },
-      () => undefined,
+      () => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        flushAnchorDrag();
+      },
     );
   };
 
@@ -2100,7 +2183,12 @@ export default function App() {
         onWheel={handleWheel}
       >
         <MapChart camera={camera} metrics={metrics} dimX={axisDimX} dimY={axisDimY} />
-        <PixelFieldCanvas projection={projection} metrics={metrics} />
+        <PixelFieldCanvas
+          projection={projection}
+          metrics={metrics}
+          zoom={camera.zoom}
+          moving={movingCanvas || wheelMoving || rotationDirection !== null}
+        />
 
         <svg
           className="leader-svg"
