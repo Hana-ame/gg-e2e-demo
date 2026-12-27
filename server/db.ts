@@ -406,10 +406,30 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
     if (dimensions.length < 2) return createDefaultState();
 
     const rows = selectActiveCards.all() as CardRow[];
-    const valuesByCard = readValuesForCards(
-      rows.map((row) => row.id),
-      dimensions,
-    );
+    const valuesByCard = new Map<string, Record<string, number>>();
+    const dimIds = new Set(dimensions.map((dim) => dim.id));
+    for (const row of rows) {
+      const values: Record<string, number> = {};
+      for (const dim of dimensions) values[dim.id] = 0;
+      valuesByCard.set(row.id, values);
+    }
+    if (rows.length > 0) {
+      const allValueRows = db
+        .prepare(
+          `SELECT cv.card_id, cv.dimension_id, cv.value
+           FROM card_values cv
+           INNER JOIN cards c ON c.id = cv.card_id
+           WHERE c.archived = 0`,
+        )
+        .all() as ValueRow[];
+      for (const vrow of allValueRows) {
+        if (!dimIds.has(vrow.dimension_id)) continue;
+        const values = valuesByCard.get(vrow.card_id);
+        if (values) {
+          values[vrow.dimension_id] = Number.isFinite(vrow.value) ? vrow.value : 0;
+        }
+      }
+    }
 
     const texts: TextItem[] = rows.map((row) => ({
       id: row.id,
@@ -604,19 +624,6 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
       )
       .all(...params, limit, offset) as CardRow[];
     const valuesByCard = readValuesForCards(rows.map((row) => row.id), dimensions);
-    for (const group of chunks(rows.map((row) => row.id), 500)) {
-      if (group.length === 0) continue;
-      const placeholders = group.map(() => '?').join(',');
-      const valueRows = db
-        .prepare(`SELECT card_id, dimension_id, value FROM card_values WHERE card_id IN (${placeholders})`)
-        .all(...group) as ValueRow[];
-      for (const row of valueRows) {
-        const values = valuesByCard.get(row.card_id);
-        if (values && row.dimension_id in values) {
-          values[row.dimension_id] = Number.isFinite(row.value) ? row.value : 0;
-        }
-      }
-    }
     return {
       total: totalRow.n,
       items: rows.map((row) => toTextItem(row, dimensions, valuesByCard)),

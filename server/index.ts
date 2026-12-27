@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { dirname, extname, resolve, sep } from 'node:path';
@@ -30,11 +31,19 @@ const MIME: Record<string, string> = {
 
 const db = openCanvasDb(DB_PATH);
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+function sendJson(res: ServerResponse, status: number, payload: unknown, req?: IncomingMessage): void {
   const body = JSON.stringify(payload);
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
+  const acceptEncoding = req?.headers['accept-encoding'] || '';
+  if (body.length > 16384 && typeof acceptEncoding === 'string' && acceptEncoding.includes('gzip')) {
+    const compressed = gzipSync(Buffer.from(body, 'utf8'), { level: 3 });
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.end(compressed);
+    return;
+  }
   res.end(body);
 }
 
@@ -64,7 +73,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
   if (url.pathname === '/api/state') {
     if (req.method === 'GET') {
-      sendJson(res, 200, db.getState());
+      sendJson(res, 200, db.getState(), req);
       return;
     }
     if (req.method === 'PUT') {

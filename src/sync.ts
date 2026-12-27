@@ -69,35 +69,38 @@ export function diffCanvasState(prev: CanvasState, next: CanvasState): CanvasDif
   const viewChanged = prev.view.dimX !== next.view.dimX || prev.view.dimY !== next.view.dimY;
   const anchorsChanged = !anchorsEqual(prev.agents, next.agents);
 
-  const prevById = new Map<string, TextItem>();
-  for (const text of prev.texts) prevById.set(text.id, text);
-  const nextIds = new Set<string>();
-
   const createdCards: TextItem[] = [];
   const updatedCards: TextItem[] = [];
-  for (const text of next.texts) {
-    nextIds.add(text.id);
-    const previous = prevById.get(text.id);
-    if (!previous) {
-      createdCards.push(text);
-      continue;
-    }
-    if (previous === text) continue;
-    const metadataChanged =
-      previous.title !== text.title ||
-      previous.path !== text.path ||
-      previous.summary !== text.summary ||
-      previous.sourceHash !== text.sourceHash ||
-      previous.createdAt !== text.createdAt ||
-      previous.updatedAt !== text.updatedAt;
-    if (metadataChanged || valuesChanged(previous, text, next.dimensions)) {
-      updatedCards.push(text);
-    }
-  }
-
   const deletedCardIds: string[] = [];
-  for (const id of prevById.keys()) {
-    if (!nextIds.has(id)) deletedCardIds.push(id);
+
+  if (prev.texts !== next.texts) {
+    const prevById = new Map<string, TextItem>();
+    for (const text of prev.texts) prevById.set(text.id, text);
+    const nextIds = new Set<string>();
+
+    for (const text of next.texts) {
+      nextIds.add(text.id);
+      const previous = prevById.get(text.id);
+      if (!previous) {
+        createdCards.push(text);
+        continue;
+      }
+      if (previous === text) continue;
+      const metadataChanged =
+        previous.title !== text.title ||
+        previous.path !== text.path ||
+        previous.summary !== text.summary ||
+        previous.sourceHash !== text.sourceHash ||
+        previous.createdAt !== text.createdAt ||
+        previous.updatedAt !== text.updatedAt;
+      if (metadataChanged || valuesChanged(previous, text, next.dimensions)) {
+        updatedCards.push(text);
+      }
+    }
+
+    for (const id of prevById.keys()) {
+      if (!nextIds.has(id)) deletedCardIds.push(id);
+    }
   }
 
   return {
