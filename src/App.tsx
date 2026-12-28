@@ -25,11 +25,13 @@ import {
   fetchCardContent,
   fetchRelatedCards,
   searchCards,
+  seedDimensionTopic,
   type RemoteCard,
 } from './api';
 import { diffCanvasState, hasCanvasDiff } from './sync';
 import {
   addDimensionToState,
+  applyCenteredElo,
   BASE_FOCAL_SCALE,
   buildVisualEncoding,
   CARD_SUMMARY_MAX_LENGTH,
@@ -167,6 +169,7 @@ function CopyPathButton({ path }: { path: string }) {
 }
 
 const MAX_CLUSTER_LIST_ROWS = 60;
+const ZERO_POLE: Vec3 = { x: 0, y: 0, z: -1 };
 const INFINITY_POLE: Vec3 = { x: 0, y: 0, z: 1 };
 
 export default function App() {
@@ -209,6 +212,8 @@ export default function App() {
   const [hoverTextId, setHoverTextId] = useState<string | null>(null);
   const [dimsOpen, setDimsOpen] = useState(false);
   const [newDimName, setNewDimName] = useState('');
+  const [seedingDimId, setSeedingDimId] = useState<string | null>(null);
+  const [seedNotice, setSeedNotice] = useState<string | null>(null);
   const canvasRootRef = useRef<HTMLDivElement>(null);
   const sphereRef = useRef<SphereCanvasHandle>(null);
   const stateRef = useRef(state);
@@ -626,7 +631,7 @@ export default function App() {
     setSelection({ kind: 'text', id: text.id });
     setSelectedClusterIds(null);
     setHoverTextId(null);
-    focusSpherePoint(INFINITY_POLE);
+    focusSpherePoint(ZERO_POLE);
   };
 
   const addAnchor = () => {
@@ -724,6 +729,45 @@ export default function App() {
         dim.id === dimId ? { ...dim, name } : dim,
       ),
     }));
+  };
+
+  const updateDimensionTopic = (dimId: string, topic: string) => {
+    setState((current) => ({
+      ...current,
+      dimensions: current.dimensions.map((dim) =>
+        dim.id === dimId ? { ...dim, topic } : dim,
+      ),
+    }));
+  };
+
+  const seedDimensionFromTopic = async (dimId: string) => {
+    const dim = state.dimensions.find((item) => item.id === dimId);
+    if (!dim) return;
+    const topic = (dim.topic ?? '').trim();
+    if (!topic) {
+      setSeedNotice('请先给这个轴填写话题。');
+      return;
+    }
+    const ok = window.confirm(
+      `按话题「${topic}」重算“${dim.name}”轴的初始 ELO？\n命中话题的卡片得到正分，未命中为 0（中心）；该轴现有手动正负投票会被覆盖。`,
+    );
+    if (!ok) return;
+    setSeedingDimId(dimId);
+    setSeedNotice(null);
+    try {
+      const result = await seedDimensionTopic(dimId, topic);
+      const fresh = normalizeState(await fetchCanvasState());
+      savedStateRef.current = fresh;
+      skipNextSaveRef.current = true;
+      setState(fresh);
+      setSeedNotice(
+        `“${dim.name}”已按话题重算：${result.matched.toLocaleString()} / ${result.total.toLocaleString()} 张卡片获得正分（其余为 0 中心）。`,
+      );
+    } catch (error) {
+      setSeedNotice(`重算失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setSeedingDimId(null);
+    }
   };
 
   const removeDimension = (dimId: string) => {
@@ -916,22 +960,22 @@ export default function App() {
               <MapPin size={15} /> 访问锚点
             </button>
             <button type="button" className="btn" onClick={() => setDimsOpen(true)}>
-              <Layers size={15} /> 维度
+              <Layers size={15} /> 话题轴
             </button>
             <button
               type="button"
               className="btn"
               onClick={lookAtInfinity}
-              title="旋转球面查看 ∞ (0, 0) 点"
+              title="旋转球面查看 ∞ 极（±大数）"
             >
-              <Compass size={15} /> 看 ∞
+              <Compass size={15} /> 看 ∞ 极
             </button>
             <button
               type="button"
               className="btn icon-only"
               onClick={resetView}
-              title="回到原点视角"
-              aria-label="回到原点视角"
+              title="回到中心 0 视角"
+              aria-label="回到中心 0 视角"
             >
               <Maximize2 size={15} />
             </button>
@@ -1110,13 +1154,13 @@ export default function App() {
         {!selectedText && !selectedAgent && !showingCluster && (
           <div className="inspector-body">
             <p className="lead">
-              选中的两个维度先球极化到单位球面，再由独立 Canvas 马赛克点云引擎每帧全量实时投影；拖动、缩放与静止保持一致密度，马赛克块随缩放平滑放缩。
+              每个轴是一个话题的零中心 ELO：关注为正、反向关注为负、完全正交为 0。选中的两个轴球极化到单位球面后由 Canvas 马赛克点云每帧投影；0 落在画布中心，正负方向沿轴展开。
             </p>
 
             <div className="formula-card">
               <div className="formula-row">
                 <span className="formula-key">S²</span>
-                <code>(2a, 2b, 1−r²) / (1+r²)</code>
+                <code>(2u, 2v, r²−1) / (1+r²), u=a/200, v=b/200</code>
               </div>
               <div className="formula-row">
                 <span className="formula-key">视角</span>
@@ -1127,7 +1171,7 @@ export default function App() {
                 <code>x = cx + k·X&apos;/(1−Z&apos;), y = cy − k·Y&apos;/(1−Z&apos;)</code>
               </div>
               <div className="formula-foot">
-                (0, 0) → 北极 ∞ 点；±大数 → 南极原点；独立 Canvas rAF 渲染，拖动不触发 React 重排
+                (0, 0) 正交 → 中心 0 点；±大数 → ∞ 极；独立 Canvas rAF 渲染，拖动不触发 React 重排
               </div>
             </div>
 
@@ -1248,7 +1292,7 @@ export default function App() {
                 <b>拖空白区域</b>：独立 Canvas 60fps 四元数旋转球面，零 React 重渲染。
               </div>
               <div className="hint-line">
-                <b>点击像素点云</b>：单点直接选中，密集区域展开右侧折叠列表（含 ∞ 点）。
+                <b>点击像素点云</b>：单点直接选中，密集区域展开右侧折叠列表（含中心 0 点）。
               </div>
               <div className="hint-line">
                 <b>拖动已选点 / 锚点</b>：实时逆球极投影预览，松手后增量写回 SQLite。
@@ -1263,7 +1307,7 @@ export default function App() {
                 <MapPin size={14} /> 添加锚点
               </button>
               <button type="button" className="btn" onClick={() => setDimsOpen(true)}>
-                <Layers size={14} /> 管理维度
+                <Layers size={14} /> 管理话题轴
               </button>
             </div>
           </div>
@@ -1324,8 +1368,8 @@ export default function App() {
             </label>
 
             <div className="section-title">
-              <span>全部维度</span>
-              <span className="section-meta">0 = ∞</span>
+              <span>全部话题轴</span>
+              <span className="section-meta">0 = 正交中心 · ELO</span>
             </div>
             <div className="dim-editor-list">
               {state.dimensions.map((dim) => {
@@ -1333,38 +1377,83 @@ export default function App() {
                 const isAutoDim = dim.owner === 'auto';
                 return (
                   <div className="dim-editor-row" key={dim.id}>
-                    <div className="dim-editor-name">
-                      <i style={{ background: dim.color }} />
-                      <span>{dim.name}</span>
-                      {dim.id === state.view.dimX && <em className="axis-flag">X</em>}
-                      {dim.id === state.view.dimY && <em className="axis-flag">Y</em>}
-                      {isAutoDim && (
-                        <em className="axis-flag" title="由 sync:kb 自动计算，页面只读">
-                          自动
-                        </em>
-                      )}
+                    <div className="dim-editor-head">
+                      <div className="dim-editor-name">
+                        <i style={{ background: dim.color }} />
+                        <span>{dim.name}</span>
+                        {dim.id === state.view.dimX && <em className="axis-flag">X</em>}
+                        {dim.id === state.view.dimY && <em className="axis-flag">Y</em>}
+                        {isAutoDim && (
+                          <em className="axis-flag" title="由 sync:kb 自动计算，页面只读">
+                            自动
+                          </em>
+                        )}
+                      </div>
+                      <div className="dim-editor-input">
+                        <EditableNumber
+                          value={value}
+                          disabled={isAutoDim}
+                          onChange={(next) => updateTextValue(selectedText.id, dim.id, next)}
+                          ariaLabel={`${selectedText.title} 的 ${dim.name}`}
+                        />
+                        {value === 0 && (
+                          <span className="center-badge" title="0 = 完全正交 / 画布中心">
+                            中心
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div className="dim-editor-input">
-                      <EditableNumber
-                        value={value}
-                        disabled={isAutoDim}
-                        onChange={(next) => updateTextValue(selectedText.id, dim.id, next)}
-                        ariaLabel={`${selectedText.title} 的 ${dim.name}`}
-                      />
-                      {value === 0 && (
-                        <span className="infinity-badge" title="0 对应无穷远点">
-                          ∞
-                        </span>
-                      )}
+                    <div className={`dim-editor-topic${dim.topic?.trim() ? '' : ' is-empty'}`}>
+                      话题：{dim.topic?.trim() || '未选择'}
                     </div>
+                    {!isAutoDim && (
+                      <div className="elo-vote-row">
+                        <button
+                          type="button"
+                          className="elo-vote-btn pos"
+                          title="关注：对该话题投正分"
+                          onClick={() =>
+                            updateTextValue(
+                              selectedText.id,
+                              dim.id,
+                              applyCenteredElo(value, 'support'),
+                            )
+                          }
+                        >
+                          关注 +
+                        </button>
+                        <button
+                          type="button"
+                          className="elo-vote-btn neutral"
+                          title="完全正交：回到 0 中心"
+                          onClick={() => updateTextValue(selectedText.id, dim.id, 0)}
+                        >
+                          正交 0
+                        </button>
+                        <button
+                          type="button"
+                          className="elo-vote-btn neg"
+                          title="反向关注：对该话题投负分"
+                          onClick={() =>
+                            updateTextValue(
+                              selectedText.id,
+                              dim.id,
+                              applyCenteredElo(value, 'oppose'),
+                            )
+                          }
+                        >
+                          反向 −
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
             <p className="micro-note">
-              当前映射：{axisDimX.name}（X） × {axisDimY.name}（Y）。
+              当前映射：{axisDimX.name}（X） × {axisDimY.name}（Y）。每个轴选定一个话题，坐标为以 0 为中心的 ELO：关注为正、反向关注为负、完全正交为 0（画布中心）。
               {axisDimX?.owner === 'auto' || axisDimY?.owner === 'auto'
-                ? ' 自动维度由 sync:kb 计算，页面只读；切到两个手动维度后才可拖动卡片改坐标。'
+                ? ' 自动维度由 sync:kb 计算，页面只读；切到两个话题轴后可拖动卡片改坐标。'
                 : ' 选中后可直接拖动地图上的高亮圆点反向修改这两个坐标。'}
             </p>
 
@@ -1490,7 +1579,7 @@ export default function App() {
             </div>
             <p className="micro-note">
               选中该 agent 时，画布切到它查看的这两个坐标。其余{' '}
-              {Math.max(0, state.dimensions.length - 2)} 个维度不映射为坐标，在下面每条召回里以数值显示。
+              {Math.max(0, state.dimensions.length - 2)} 个话题轴不映射为坐标，在下面每条召回里以 ELO 数值显示。
             </p>
 
             <div className="section-title">
@@ -1502,7 +1591,7 @@ export default function App() {
                   onClick={() => setRecallMetric('value')}
                   title="单调分位/数值距离（不会把正负大数混在一起）"
                 >
-                  数值分位
+                  数值距离
                 </button>
                 <button
                   type="button"
@@ -1571,7 +1660,7 @@ export default function App() {
                         {axisDimY.name} {formatValue(row.b)}
                       </span>
                       {row.atInfinity && (
-                        <span className="recall-infinity-tag">无穷远点</span>
+                        <span className="recall-infinity-tag">中心 0（正交）</span>
                       )}
                     </div>
                     {otherDims.length > 0 && (
@@ -1627,11 +1716,11 @@ export default function App() {
             if (event.target === event.currentTarget) setDimsOpen(false);
           }}
         >
-          <div className="modal" role="dialog" aria-modal="true" aria-label="维度管理">
+          <div className="modal" role="dialog" aria-modal="true" aria-label="话题轴管理">
             <div className="modal-head">
               <div>
-                <div className="eyebrow">DIMENSIONS</div>
-                <h2>维度管理</h2>
+                <div className="eyebrow">TOPIC AXES</div>
+                <h2>话题轴管理</h2>
               </div>
               <button
                 type="button"
@@ -1643,32 +1732,55 @@ export default function App() {
               </button>
             </div>
             <p className="modal-note">
-              每个文本默认拥有所有维度（缺省为 0）。画布每次只把其中两个维度球极化映射到 2D 平面；更多维度只显示数值，不映射。维度数量不设上限，颜色会自动延展。
+              每个轴选定一个话题，坐标用零中心 ELO 评分：关注为正分，反向关注为负分，完全正交为 0；0 映射到画布中心。多个话题词用空格分隔。“按话题重算”只给命中话题的卡片正分，其余归 0，并会覆盖该轴现有手动投票。
             </p>
             <div className="dim-manage-list">
               {state.dimensions.map((dim) => (
-                <div className="dim-manage-row" key={dim.id}>
-                  <span className="dim-swatch" style={{ background: dim.color }} />
-                  <input
-                    type="text"
-                    value={dim.name}
-                    maxLength={12}
-                    onChange={(event) => renameDimension(dim.id, event.target.value)}
-                    aria-label="维度名称"
-                  />
-                  <button
-                    type="button"
-                    className="icon-btn subtle"
-                    onClick={() => removeDimension(dim.id)}
-                    disabled={state.dimensions.length <= 2}
-                    title={state.dimensions.length <= 2 ? '至少保留 2 个维度' : '删除维度'}
-                    aria-label="删除维度"
-                  >
-                    <Trash2 size={14} />
-                  </button>
+                <div className="dim-manage-card" key={dim.id}>
+                  <div className="dim-manage-row">
+                    <span className="dim-swatch" style={{ background: dim.color }} />
+                    <input
+                      type="text"
+                      value={dim.name}
+                      maxLength={12}
+                      onChange={(event) => renameDimension(dim.id, event.target.value)}
+                      aria-label="话题轴名称"
+                      placeholder="轴名称（如 直播）"
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn subtle"
+                      onClick={() => removeDimension(dim.id)}
+                      disabled={state.dimensions.length <= 2}
+                      title={state.dimensions.length <= 2 ? '至少保留 2 个维度' : '删除维度'}
+                      aria-label="删除维度"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                  <div className="dim-topic-row">
+                    <input
+                      type="text"
+                      value={dim.topic ?? ''}
+                      maxLength={80}
+                      placeholder="选定话题（词用空格分隔），如 livestream 直播"
+                      onChange={(event) => updateDimensionTopic(dim.id, event.target.value)}
+                      aria-label="话题"
+                    />
+                    <button
+                      type="button"
+                      className="btn dim-seed-btn"
+                      onClick={() => void seedDimensionFromTopic(dim.id)}
+                      disabled={seedingDimId === dim.id || !(dim.topic ?? '').trim()}
+                      title="按当前话题重算初始正分（覆盖该轴现有投票）"
+                    >
+                      {seedingDimId === dim.id ? '重算中…' : '按话题重算'}
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
+            {seedNotice && <p className="dim-seed-notice">{seedNotice}</p>}
             <form
               className="add-dim-form"
               onSubmit={(event) => {
@@ -1680,7 +1792,7 @@ export default function App() {
                 type="text"
                 value={newDimName}
                 maxLength={12}
-                placeholder="新维度名称"
+                placeholder="新话题轴名称"
                 onChange={(event) => setNewDimName(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter') {
@@ -1690,7 +1802,7 @@ export default function App() {
                 }}
               />
               <button type="submit" className="btn primary" disabled={!newDimName.trim()}>
-                <Plus size={14} /> 添加维度
+                <Plus size={14} /> 添加话题轴
               </button>
             </form>
             <div className="modal-actions">

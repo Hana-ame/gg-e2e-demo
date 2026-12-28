@@ -11,6 +11,7 @@ import {
   type Dimension,
   type TextItem,
 } from '../src/model.ts';
+import { seedRatingFromEvidence, tokenizeTopic, topicEvidence } from './topic-elo.ts';
 
 export type StoredCard = TextItem & {
   archived: boolean;
@@ -79,6 +80,14 @@ export type AutoDimensionDef = {
   name: string;
   color: string;
   owner?: 'auto' | 'manual';
+  topic?: string;
+};
+
+export type SeedTopicResult = {
+  dimensionId: string;
+  topic: string;
+  matched: number;
+  total: number;
 };
 
 export type SyncCardInput = {
@@ -139,6 +148,7 @@ export type CanvasDb = {
   updateCard(idOrPath: string, patch: CardPatch): StoredCard;
   deleteCard(idOrPath: string): boolean;
   applySync(cards: SyncCardInput[], options: SyncOptions): SyncResult;
+  seedDimensionTopic(dimensionId: string, topicOverride?: string): SeedTopicResult;
   getStats(): CanvasStats;
   close(): void;
 };
@@ -149,7 +159,8 @@ CREATE TABLE IF NOT EXISTS dimensions (
   name TEXT NOT NULL,
   color TEXT NOT NULL,
   owner TEXT NOT NULL DEFAULT 'manual',
-  position INTEGER NOT NULL DEFAULT 0
+  position INTEGER NOT NULL DEFAULT 0,
+  topic TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS cards (
@@ -224,6 +235,7 @@ type DimensionRow = {
   name: string;
   color: string;
   owner: string;
+  topic: string;
 };
 
 type CardRow = {
@@ -322,9 +334,13 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
+  const dimensionColumns = db.prepare('PRAGMA table_info(dimensions)').all() as Array<{ name: string }>;
+  if (!dimensionColumns.some((col) => col.name === 'topic')) {
+    db.exec("ALTER TABLE dimensions ADD COLUMN topic TEXT NOT NULL DEFAULT '';");
+  }
 
   const selectDims = db.prepare(
-    'SELECT id, name, color, owner FROM dimensions ORDER BY position ASC, id ASC',
+    'SELECT id, name, color, owner, topic FROM dimensions ORDER BY position ASC, id ASC',
   );
   const selectActiveCards = db.prepare(
     'SELECT id, title, path, summary, source_hash, archived, created_at, updated_at, position FROM cards WHERE archived = 0 ORDER BY position ASC, id ASC',
@@ -338,11 +354,11 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
   const selectSetting = db.prepare('SELECT value FROM settings WHERE key = ?');
 
   const insertDimension = db.prepare(
-    'INSERT INTO dimensions (id, name, color, owner, position) VALUES (?, ?, ?, ?, ?)',
+    'INSERT INTO dimensions (id, name, color, owner, position, topic) VALUES (?, ?, ?, ?, ?, ?)',
   );
   const upsertDimension = db.prepare(
-    `INSERT INTO dimensions (id, name, color, owner, position) VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET name = excluded.name, color = excluded.color, owner = excluded.owner, position = excluded.position`,
+    `INSERT INTO dimensions (id, name, color, owner, position, topic) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET name = excluded.name, color = excluded.color, owner = excluded.owner, position = excluded.position, topic = excluded.topic`,
   );
   const deleteDimension = db.prepare('DELETE FROM dimensions WHERE id = ?');
 
@@ -498,6 +514,7 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
       name: row.name,
       color: row.color,
       owner: row.owner === 'auto' ? 'auto' : 'manual',
+      ...(row.topic ? { topic: row.topic } : {}),
     }));
   }
 
@@ -616,6 +633,7 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
         dim.color,
         dim.owner === 'auto' ? 'auto' : 'manual',
         index,
+        (dim.topic ?? '').trim(),
       );
     });
   }
@@ -1331,6 +1349,7 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
               name: def.name,
               color: def.color,
               owner: def.owner === 'manual' ? ('manual' as const) : ('auto' as const),
+              ...(def.topic ? { topic: def.topic } : {}),
             }))
           : createDefaultState().dimensions;
         writeDimensions(initial);
@@ -1343,15 +1362,19 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
         autoIds.add(def.id);
         if (!dimensionIds.has(def.id)) {
           const nextPosition = dimensions.length;
-          insertDimension.run(def.id, def.name, def.color, def.owner === 'manual' ? 'manual' : 'auto', nextPosition);
-          dimensions = [...dimensions, { id: def.id, name: def.name, color: def.color, owner: def.owner === 'manual' ? 'manual' : 'auto' }];
+          const owner = def.owner === 'manual' ? 'manual' : 'auto';
+          const topic = (def.topic ?? '').trim();
+          insertDimension.run(def.id, def.name, def.color, owner, nextPosition, topic);
+          dimensions = [...dimensions, { id: def.id, name: def.name, color: def.color, owner, ...(topic ? { topic } : {}) }];
           dimensionIds.add(def.id);
           dimensionsAdded += 1;
         } else {
-          db.prepare('UPDATE dimensions SET name = ?, color = ?, owner = ? WHERE id = ?').run(
+          const topic = (def.topic ?? '').trim();
+          db.prepare('UPDATE dimensions SET name = ?, color = ?, owner = ?, topic = ? WHERE id = ?').run(
             def.name,
             def.color,
             def.owner === 'manual' ? 'manual' : 'auto',
+            topic,
             def.id,
           );
         }
@@ -1425,7 +1448,20 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
             Math.trunc(card.updatedAt),
             nextPosition++,
           );
-          for (const dim of dimensions) insertValueSafe(id, dim.id, 0);
+          for (const dim of dimensions) {
+            insertValueSafe(id, dim.id, 0);
+            const topic = (dim.topic ?? '').trim();
+            if (topic && !autoIds.has(dim.id)) {
+              const terms = tokenizeTopic(topic);
+              const evidence = topicEvidence(
+                terms,
+                { title: card.title, path, summary: clampSummary(card.summary) },
+                card.tags ?? [],
+              );
+              const rating = seedRatingFromEvidence(evidence);
+              if (rating !== 0) insertValueSafe(id, dim.id, rating);
+            }
+          }
           matchedIds.add(id);
           cardId = id;
           created += 1;
@@ -1495,6 +1531,53 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
     };
   }
 
+  function seedDimensionTopic(dimensionId: string, topicOverride?: string): SeedTopicResult {
+    const dimensions = readDimensions();
+    const dim = dimensions.find((item) => item.id === dimensionId);
+    if (!dim) throw httpError(404, `Unknown dimension: ${dimensionId}`);
+    const topic = (topicOverride ?? dim.topic ?? '').trim();
+    if (!topic) throw httpError(400, 'Dimension has no topic. Set a topic first.');
+    const terms = tokenizeTopic(topic);
+    if (terms.length === 0) throw httpError(400, 'Topic has no usable terms.');
+
+    const activeCards = db
+      .prepare('SELECT id, title, path, summary FROM cards WHERE archived = 0')
+      .all() as Array<{ id: string; title: string; path: string; summary: string }>;
+    const tagsByCard = new Map<string, string[]>();
+    const tagRows = db
+      .prepare(
+        `SELECT ct.card_id AS card_id, ct.tag AS tag
+         FROM card_tags ct INNER JOIN cards c ON c.id = ct.card_id
+         WHERE c.archived = 0`,
+      )
+      .all() as Array<{ card_id: string; tag: string }>;
+    for (const row of tagRows) {
+      const list = tagsByCard.get(row.card_id);
+      if (list) list.push(row.tag);
+      else tagsByCard.set(row.card_id, [row.tag]);
+    }
+
+    let matched = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('UPDATE dimensions SET topic = ? WHERE id = ?').run(topic, dimensionId);
+      db.prepare('DELETE FROM card_values WHERE dimension_id = ?').run(dimensionId);
+      for (const card of activeCards) {
+        const evidence = topicEvidence(terms, card, tagsByCard.get(card.id) ?? []);
+        const rating = seedRatingFromEvidence(evidence);
+        if (rating === 0) continue;
+        insertValueSafe(card.id, dimensionId, rating);
+        matched += 1;
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+
+    return { dimensionId, topic, matched, total: activeCards.length };
+  }
+
   function getStats(): CanvasStats {
     const dimensionRow = db.prepare('SELECT COUNT(*) AS n FROM dimensions').get() as { n: number };
     const activeRow = db.prepare('SELECT COUNT(*) AS n FROM cards WHERE archived = 0').get() as { n: number };
@@ -1539,6 +1622,7 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
     updateCard,
     deleteCard,
     applySync,
+    seedDimensionTopic,
     getStats,
     close: () => db.close(),
   };

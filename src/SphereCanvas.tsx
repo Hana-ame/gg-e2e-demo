@@ -15,6 +15,7 @@ import {
   inversePair,
   pairToSphere,
   projectPair,
+  SPHERE_SCALE,
   projectSphereToScreen,
   rotateCameraByDrag,
   rotateCameraByScreenRotation,
@@ -80,7 +81,7 @@ function computeMosaicTilePx(zoom: number): number {
 
 const MAGNITUDE_RINGS = [0.25, 0.5, 1, 2, 4, 10];
 const DIAGONAL_MERIDIANS = [Math.PI / 4, (3 * Math.PI) / 4];
-const ORIGIN_POLE: Vec3 = { x: 0, y: 0, z: -1 };
+const ZERO_POLE: Vec3 = { x: 0, y: 0, z: -1 };
 const INFINITY_POLE: Vec3 = { x: 0, y: 0, z: 1 };
 
 const AXIS_POS_RGB = [142, 193, 172];
@@ -130,7 +131,7 @@ function sampleMagnitudeRing(magnitude: number, steps = 96): Vec3[] {
   const r2 = magnitude * magnitude;
   const denom = 1 + r2;
   const rho = (2 * magnitude) / denom;
-  const z = (1 - r2) / denom;
+  const z = (r2 - 1) / denom;
   const pts: Vec3[] = [];
   for (let i = 0; i < steps; i += 1) {
     const angle = (2 * Math.PI * i) / steps;
@@ -166,15 +167,15 @@ const RING_SAMPLES = MAGNITUDE_RINGS.map((m) => ({
 }));
 
 const AXIS_UNIT_POINTS = [
-  { key: 'px', tone: 'pos' as const, p: pairToSphere(1, 0), isX: true, sign: '+' },
-  { key: 'nx', tone: 'neg' as const, p: pairToSphere(-1, 0), isX: true, sign: '−' },
-  { key: 'py', tone: 'pos' as const, p: pairToSphere(0, 1), isX: false, sign: '+' },
-  { key: 'ny', tone: 'neg' as const, p: pairToSphere(0, -1), isX: false, sign: '−' },
+  { key: 'px', tone: 'pos' as const, p: pairToSphere(SPHERE_SCALE, 0), isX: true, sign: '+' },
+  { key: 'nx', tone: 'neg' as const, p: pairToSphere(-SPHERE_SCALE, 0), isX: true, sign: '−' },
+  { key: 'py', tone: 'pos' as const, p: pairToSphere(0, SPHERE_SCALE), isX: false, sign: '+' },
+  { key: 'ny', tone: 'neg' as const, p: pairToSphere(0, -SPHERE_SCALE), isX: false, sign: '−' },
 ];
 
 const RING_TICK_POINTS = [
-  { label: 'm=0.5', p: pairToSphere(0.5, 0) },
-  { label: 'm=2', p: pairToSphere(2, 0) },
+  { label: '+100', p: pairToSphere(100, 0) },
+  { label: '+200', p: pairToSphere(SPHERE_SCALE, 0) },
 ];
 
 
@@ -227,18 +228,20 @@ function buildFieldBuffers(texts: TextItem[], dimXId: string, dimYId: string): F
     bs[i] = b;
     const catIdx = colorIdx[i] < bucketLists.length ? colorIdx[i] : 0;
     if (bucketLists[catIdx]) bucketLists[catIdx].push(i);
-    const r2 = a * a + b * b;
+    const u = a / SPHERE_SCALE;
+    const v = b / SPHERE_SCALE;
+    const r2 = u * u + v * v;
     if (r2 < 1e-24) {
       sx[i] = 0;
       sy[i] = 0;
-      sz[i] = 1;
+      sz[i] = -1;
       atInf[i] = 1;
       infList.push(i);
     } else {
       const denom = 1 + r2;
-      sx[i] = (2 * a) / denom;
-      sy[i] = (2 * b) / denom;
-      sz[i] = (1 - r2) / denom;
+      sx[i] = (2 * u) / denom;
+      sy[i] = (2 * v) / denom;
+      sz[i] = (r2 - 1) / denom;
       atInf[i] = 0;
     }
   }
@@ -499,55 +502,55 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
     const inScreen = (x: number, y: number) =>
       x >= 10 && x <= metrics.width - 10 && y >= 10 && y <= metrics.height - 10;
 
-    // Origin pole (±large)
-    const origin = projectSphereToScreen(ORIGIN_POLE, camera, metrics);
-    if (origin.visible && inScreen(origin.x, origin.y)) {
-      ctx.strokeStyle = 'rgba(222, 234, 228, 0.52)';
-      ctx.lineWidth = 1.3;
-      ctx.beginPath();
-      ctx.moveTo(origin.x - 8, origin.y);
-      ctx.lineTo(origin.x + 8, origin.y);
-      ctx.moveTo(origin.x, origin.y - 8);
-      ctx.lineTo(origin.x, origin.y + 8);
-      ctx.stroke();
-      ctx.font = '500 14px ui-sans-serif, -apple-system, "Microsoft YaHei", sans-serif';
-      ctx.fillStyle = 'rgba(202, 216, 209, 0.72)';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('原点 (±大数)', origin.x + 12, origin.y);
-    }
-
-    // Infinity pole (0, 0) — full exact count, never truncated to 999+
-    const infinity = projectSphereToScreen(INFINITY_POLE, camera, metrics);
-    if (infinity.visible && inScreen(infinity.x, infinity.y)) {
-      const infCount = buf.infinityIndices.length;
-      const infText = infCount.toLocaleString();
-      const badgeRadius = infCount > 0 ? Math.max(11, Math.min(24, 8 + infText.length * 2.4)) : 6;
+    // Zero / orthogonal center pole (0, 0) — exact count, never truncated to 999+
+    const zero = projectSphereToScreen(ZERO_POLE, camera, metrics);
+    if (zero.visible && inScreen(zero.x, zero.y)) {
+      const zeroCount = buf.infinityIndices.length;
+      const zeroText = zeroCount.toLocaleString();
+      const badgeRadius = zeroCount > 0 ? Math.max(11, Math.min(24, 8 + zeroText.length * 2.4)) : 6;
       ctx.strokeStyle = 'rgba(222, 234, 228, 0.62)';
       ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.arc(infinity.x, infinity.y, badgeRadius, 0, Math.PI * 2);
+      ctx.arc(zero.x, zero.y, badgeRadius, 0, Math.PI * 2);
       ctx.stroke();
-      if (infCount > 0) {
+      if (zeroCount > 0) {
         ctx.fillStyle = 'rgba(25, 33, 31, 0.9)';
         ctx.fill();
-        ctx.font = infCount > 999
+        ctx.font = zeroCount > 999
           ? '600 8.5px ui-sans-serif, -apple-system, sans-serif'
           : '600 10.5px ui-sans-serif, -apple-system, sans-serif';
         ctx.fillStyle = '#e8f0ec';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(infText, infinity.x, infinity.y + 0.5);
+        ctx.fillText(zeroText, zero.x, zero.y + 0.5);
       }
       ctx.font = '600 14.5px ui-sans-serif, -apple-system, "Microsoft YaHei", sans-serif';
       ctx.fillStyle = 'rgba(220, 232, 226, 0.82)';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillText(
-        infCount > 0 ? `∞ (0, 0) · ${infText} 篇` : '∞ (0, 0)',
-        infinity.x + (infCount > 0 ? badgeRadius + 5 : 12),
-        infinity.y,
+        zeroCount > 0 ? `0 中心 (0, 0) · ${zeroText} 篇` : '0 中心 (0, 0)',
+        zero.x + (zeroCount > 0 ? badgeRadius + 5 : 12),
+        zero.y,
       );
+    }
+
+    // Infinity pole (±large)
+    const infinity = projectSphereToScreen(INFINITY_POLE, camera, metrics);
+    if (infinity.visible && inScreen(infinity.x, infinity.y)) {
+      ctx.strokeStyle = 'rgba(222, 234, 228, 0.46)';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(infinity.x - 7, infinity.y);
+      ctx.lineTo(infinity.x + 7, infinity.y);
+      ctx.moveTo(infinity.x, infinity.y - 7);
+      ctx.lineTo(infinity.x, infinity.y + 7);
+      ctx.stroke();
+      ctx.font = '500 13.5px ui-sans-serif, -apple-system, "Microsoft YaHei", sans-serif';
+      ctx.fillStyle = 'rgba(202, 216, 209, 0.64)';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('∞ (±大数)', infinity.x + 12, infinity.y);
     }
 
     // Axis labels
@@ -569,8 +572,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
       ctx.textAlign = centered ? 'center' : 'left';
       ctx.fillStyle = item.tone === 'pos' ? AXIS_POS_LABEL : AXIS_NEG_LABEL;
       const name = item.isX ? dimX.name : dimY.name;
-      const suffix = item.tone === 'pos' ? '(1)' : '(-1)';
-      ctx.fillText(`${item.sign}${name} ${suffix}`, labelX, labelY);
+      ctx.fillText(`${item.sign}${name}`, labelX, labelY);
     }
 
     // Ring ticks
@@ -1162,18 +1164,18 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
         return;
       }
 
-      // Click on canvas without drag: hit-test ∞ pole or full projected point cloud
+      // Click on canvas without drag: hit-test zero/center pole or full projected point cloud
       if (!drag.moved && buf) {
         const pos = clientToLocal(event.clientX, event.clientY);
 
-        // Check ∞ (0,0) pole first
+        // Check zero (0,0) center pole first
         if (buf.infinityIndices.length > 0) {
-          const infProj = projectSphereToScreen(
-            INFINITY_POLE,
+          const zeroProj = projectSphereToScreen(
+            ZERO_POLE,
             cameraRef.current,
             p.metrics,
           );
-          if (infProj.visible && Math.hypot(infProj.x - pos.x, infProj.y - pos.y) <= 22) {
+          if (zeroProj.visible && Math.hypot(zeroProj.x - pos.x, zeroProj.y - pos.y) <= 22) {
             if (buf.infinityIndices.length === 1) {
               p.onSelectText(p.texts[buf.infinityIndices[0]].id);
             } else {

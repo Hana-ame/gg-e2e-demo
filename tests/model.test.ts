@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addDimensionToState,
+  applyCenteredElo,
   cameraLookingAt,
   clusterScreenPoints,
   buildVisualEncoding,
@@ -34,24 +35,26 @@ const TEST_METRICS: ViewportMetrics = {
   baseScale: 300,
 };
 
-test('zero pair maps to north pole (∞) and becomes centered when rotating to ∞', () => {
+test('zero pair maps to south/center pole and is centered in the default view', () => {
   const sphere = pairToSphere(0, 0);
-  assert.deepEqual(sphere, { x: 0, y: 0, z: 1 });
+  assert.deepEqual(sphere, { x: 0, y: 0, z: -1 });
 
   const defaultCam = createInitialCamera();
-  const atOriginView = projectPair(0, 0, defaultCam, TEST_METRICS);
-  assert.equal(atOriginView.atInfinity, true);
-  assert.equal(atOriginView.magnitude, 0);
-  assert.equal(atOriginView.visible, false);
+  const centerView = projectPair(0, 0, defaultCam, TEST_METRICS);
+  assert.equal(centerView.atInfinity, true);
+  assert.equal(centerView.magnitude, 0);
+  assert.equal(centerView.visible, true);
+  assert.ok(Math.abs(centerView.x - TEST_METRICS.cx) < 1e-6);
+  assert.ok(Math.abs(centerView.y - TEST_METRICS.cy) < 1e-6);
 
-  const infCam = cameraLookingAt({ x: 0, y: 0, z: 1 }, 1);
-  const atInfView = projectPair(0, 0, infCam, TEST_METRICS);
-  assert.equal(atInfView.visible, true);
-  assert.ok(Math.abs(atInfView.x - TEST_METRICS.cx) < 1e-6);
-  assert.ok(Math.abs(atInfView.y - TEST_METRICS.cy) < 1e-6);
+  const zeroCam = cameraLookingAt({ x: 0, y: 0, z: -1 }, 1);
+  const atZeroView = projectPair(0, 0, zeroCam, TEST_METRICS);
+  assert.equal(atZeroView.visible, true);
+  assert.ok(Math.abs(atZeroView.x - TEST_METRICS.cx) < 1e-6);
+  assert.ok(Math.abs(atZeroView.y - TEST_METRICS.cy) < 1e-6);
 });
 
-test('positive and negative large values both collapse near the south pole (screen center)', () => {
+test('positive and negative large values approach the infinity pole and clip at the default view', () => {
   const defaultCam = createInitialCamera();
   const samples: [number, number][] = [
     [1_000_000, -1_000_000],
@@ -61,9 +64,8 @@ test('positive and negative large values both collapse near the south pole (scre
   for (const [a, b] of samples) {
     const proj = projectPair(a, b, defaultCam, TEST_METRICS);
     assert.equal(proj.atInfinity, false);
-    assert.equal(proj.visible, true);
-    assert.ok(proj.sphere.z < -0.999);
-    assert.ok(Math.hypot(proj.x - TEST_METRICS.cx, proj.y - TEST_METRICS.cy) < 1);
+    assert.ok(proj.sphere.z > 0.99);
+    assert.equal(proj.visible, false);
   }
 });
 
@@ -90,8 +92,8 @@ test('quaternion drag rotates the sphere and tracks cursor 1:1 near center', () 
   const qNorm = Math.hypot(dragged.q.w, dragged.q.x, dragged.q.y, dragged.q.z);
   assert.ok(Math.abs(qNorm - 1) < 1e-9);
 
-  // A point near the South pole should move right (+dx) and down (+dy) by ~24, ~12 px.
-  const originMoved = projectPair(1e5, 0, dragged, TEST_METRICS);
+  // The zero/center point at the South pole should move right (+dx) and down (+dy) by ~24, ~12 px.
+  const originMoved = projectPair(0, 0, dragged, TEST_METRICS);
   assert.ok(Math.abs((originMoved.x - TEST_METRICS.cx) - 24) < 1.5);
   assert.ok(Math.abs((originMoved.y - TEST_METRICS.cy) - 12) < 1.5);
 });
@@ -134,30 +136,33 @@ test('zoomCameraAtScreen keeps the world point under the cursor in place', () =>
   assert.ok(Math.abs(projected.y - cursor.y) < 2, `y drift: ${projected.y - cursor.y}`);
 });
 
-test('dragging directly onto visible ∞ pole recovers exactly zero', () => {
-  const infCam = cameraLookingAt({ x: 0, y: 0, z: 1 }, 1);
-  assert.deepEqual(inversePair(TEST_METRICS.cx, TEST_METRICS.cy, infCam, TEST_METRICS), {
+test('dragging directly onto visible zero/center pole recovers exactly zero', () => {
+  const zeroCam = createInitialCamera();
+  assert.deepEqual(inversePair(TEST_METRICS.cx, TEST_METRICS.cy, zeroCam, TEST_METRICS), {
     a: 0,
     b: 0,
   });
-  assert.deepEqual(sphereToPair({ x: 0, y: 0, z: 1 }), { a: 0, b: 0 });
+  assert.deepEqual(sphereToPair({ x: 0, y: 0, z: -1 }), { a: 0, b: 0 });
 });
 
-test('projectText places large values near origin and zero pair at north pole', () => {
+test('projectText places zero pair at center and positive values toward positive axes', () => {
   const state = createDefaultState();
   const cam = createInitialCamera();
 
-  const infinityText = state.texts.find((text) => text.id === 'text-infinity');
-  assert.ok(infinityText);
-  const infPoint = projectText(infinityText, state.view.dimX, state.view.dimY, cam, TEST_METRICS);
-  assert.equal(infPoint.atInfinity, true);
-  assert.equal(infPoint.sphere.z, 1);
+  const zeroText = state.texts.find((text) => text.id === 'text-infinity');
+  assert.ok(zeroText);
+  const zeroPoint = projectText(zeroText, state.view.dimX, state.view.dimY, cam, TEST_METRICS);
+  assert.equal(zeroPoint.atInfinity, true);
+  assert.equal(zeroPoint.sphere.z, -1);
+  assert.equal(zeroPoint.visible, true);
+  assert.ok(Math.hypot(zeroPoint.x - TEST_METRICS.cx, zeroPoint.y - TEST_METRICS.cy) < 1e-6);
 
-  const collapse = state.texts.find((text) => text.id === 'text-collapse');
-  assert.ok(collapse);
-  const collapsePoint = projectText(collapse, state.view.dimX, state.view.dimY, cam, TEST_METRICS);
-  assert.equal(collapsePoint.visible, true);
-  assert.ok(Math.hypot(collapsePoint.x - TEST_METRICS.cx, collapsePoint.y - TEST_METRICS.cy) < 5);
+  const vector = state.texts.find((text) => text.id === 'text-vector');
+  assert.ok(vector);
+  const vectorPoint = projectText(vector, state.view.dimX, state.view.dimY, cam, TEST_METRICS);
+  assert.equal(vectorPoint.visible, true);
+  assert.ok(vectorPoint.x > TEST_METRICS.cx);
+  assert.ok(vectorPoint.y < TEST_METRICS.cy);
 });
 
 test('anchor recall is sorted by spherical great-circle distance', () => {
@@ -165,8 +170,9 @@ test('anchor recall is sorted by spherical great-circle distance', () => {
   const rows = computeAnchorRecall(state, state.agents[0]);
 
   assert.equal(rows[0].text.id, 'text-vector');
-  assert.equal(rows[rows.length - 1].text.id, 'text-infinity');
-  assert.equal(rows[rows.length - 1].atInfinity, true);
+  assert.equal(rows[rows.length - 1].text.id, 'text-collapse');
+  const zeroRow = rows.find((row) => row.text.id === 'text-infinity');
+  assert.ok(zeroRow?.atInfinity);
 
   for (let i = 1; i < rows.length; i += 1) {
     assert.ok(rows[i - 1].distance <= rows[i].distance + 1e-12);
@@ -413,7 +419,8 @@ test('valueSpaceDistance and value-mode anchor recall separate opposite ±large 
 
   const bySphere = computeAnchorRecall(state, anchor, 'sphere');
   assert.equal(bySphere[0].text.id, 'pos-extreme');
-  assert.equal(bySphere[1].text.id, 'neg-extreme');
+  assert.equal(bySphere[1].text.id, 'pos-mid');
+  assert.equal(bySphere[2].text.id, 'neg-extreme');
 });
 
 test('buildVisualEncoding groups indexes, subdirectories or primaryTag and scales size by inLinks', () => {
@@ -438,4 +445,24 @@ test('buildVisualEncoding groups indexes, subdirectories or primaryTag and scale
   const encDir = buildVisualEncoding(nestedTexts);
   assert.equal(encDir.mode, 'dir');
   assert.notEqual(encDir.colorIdx[0], encDir.colorIdx[1]);
+});
+
+test('centered topic ELO: support is positive, oppose negative, neutral resets to zero', () => {
+  const support = applyCenteredElo(0, 'support');
+  assert.equal(support, 16);
+  const oppose = applyCenteredElo(0, 'oppose');
+  assert.equal(oppose, -16);
+  assert.equal(applyCenteredElo(123.45, 'neutral'), 0);
+
+  const secondSupport = applyCenteredElo(support, 'support');
+  assert.ok(secondSupport > support);
+  assert.ok(secondSupport - support < 16);
+
+  const strongerOppose = applyCenteredElo(100, 'oppose');
+  assert.ok(strongerOppose < 100);
+  assert.ok(strongerOppose > 0);
+
+  const weighted = applyCenteredElo(0, 'support', 3);
+  assert.ok(weighted > secondSupport);
+  assert.ok(weighted <= 48);
 });

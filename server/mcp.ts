@@ -1,7 +1,14 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
-import { pairToSphere, sphericalDistance, valueSpaceDistance, type RecallMetric } from '../src/model.ts';
+import {
+  applyCenteredElo,
+  pairToSphere,
+  sphericalDistance,
+  valueSpaceDistance,
+  type EloStance,
+  type RecallMetric,
+} from '../src/model.ts';
 import { openCanvasDb, type CanvasDb, type CardPatch, type StoredCard } from './db.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -136,7 +143,7 @@ const TOOLS = [
   },
   {
     name: 'recall_at',
-    description: 'Recall the nearest knowledge cards from any two dimensions and a coordinate pair (a, b). Defaults to monotonic value/rank distance (metric="value") to prevent ±large extremes from colliding at the south pole; pass metric="sphere" for Riemann-sphere distance.',
+    description: 'Recall the nearest knowledge cards from any two topic axes and a coordinate pair (a, b) (zero-centered ELO). Defaults to monotonic value distance (metric="value") so ±large extremes stay separated; pass metric="sphere" for Riemann-sphere great-circle distance.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -278,6 +285,50 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'set_axis_topic',
+    description: 'Select/change the topic of an ELO axis (dimension). Coordinates are zero-centered ELO ratings: >0 关注, 0 正交/中心, <0 反向关注. Pass reseed=true to recompute initial positive ratings from this topic.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dimension: { type: 'string', description: 'Dimension id, name or current topic' },
+        topic: { type: 'string', description: 'Topic query, e.g. "livestream 直播"' },
+        name: { type: 'string', description: 'Optional display name for the axis' },
+        reseed: { type: 'boolean', default: false },
+      },
+      required: ['dimension', 'topic'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'seed_axis_from_topic',
+    description: 'Recompute initial positive (关注) ELO ratings for an axis from its topic. Cards with no topic evidence become 0 (orthogonal/center); explicit negative / oppose votes are overwritten by this reseed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dimension: { type: 'string', description: 'Dimension id, name or topic' },
+        topic: { type: 'string', description: 'Optional topic override' },
+      },
+      required: ['dimension'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'rate_card_topic',
+    description: 'Apply a zero-centered ELO vote on a topic axis for one card: stance="support" (关注, positive shift), "oppose" (反向关注, negative shift), or "neutral" (正交, reset to 0 center).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        path: { type: 'string' },
+        dimension: { type: 'string', description: 'Dimension id, name or topic' },
+        stance: { type: 'string', enum: ['support', 'oppose', 'neutral'] },
+        weight: { type: 'number', description: 'Repeated vote count 1-20, default 1' },
+      },
+      required: ['dimension', 'stance'],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 function parseValues(value: unknown): Record<string, number> | undefined {
@@ -300,6 +351,25 @@ function selectorFrom(args: JsonObject): string {
   throw toolError('Provide id or path');
 }
 
+function findDimension(
+  dimensions: Array<{ id: string; name: string; topic?: string }>,
+  key: string,
+) {
+  const needle = key.trim().toLowerCase();
+  const dim = dimensions.find(
+    (item) =>
+      item.id.toLowerCase() === needle ||
+      item.name.toLowerCase() === needle ||
+      (item.topic ?? '').toLowerCase() === needle,
+  );
+  if (!dim) {
+    throw toolError(
+      `Unknown dimension: ${key}. Available: ${dimensions.map((item) => `${item.id}/${item.name}`).join(', ')}`,
+    );
+  }
+  return dim;
+}
+
 function callTool(db: CanvasDb, name: string, rawArgs: unknown): JsonObject {
   const args = asObject(rawArgs);
   switch (name) {
@@ -310,6 +380,8 @@ function callTool(db: CanvasDb, name: string, rawArgs: unknown): JsonObject {
           id: dim.id,
           name: dim.name,
           owner: dim.owner ?? 'manual',
+          topic: dim.topic ?? '',
+          scale: 'centered-elo',
         })),
         anchors: state.agents.map((anchor) => ({
           id: anchor.id,
@@ -458,6 +530,83 @@ function callTool(db: CanvasDb, name: string, rawArgs: unknown): JsonObject {
         dimY: asString(args.dimY)?.trim() || undefined,
       });
       return { anchor };
+    }
+    case 'set_axis_topic': {
+      const key = asString(args.dimension)?.trim();
+      if (!key) throw toolError('dimension is required');
+      const topic = asString(args.topic)?.trim();
+      if (!topic) throw toolError('topic is required');
+      const state = db.getState();
+      const dim = findDimension(state.dimensions, key);
+      const newName = asString(args.name)?.trim();
+      const updated = state.dimensions.map((item) =>
+        item.id === dim.id
+          ? { ...item, topic, ...(newName ? { name: newName } : {}) }
+          : item,
+      );
+      const saved = db.setDimensions(updated);
+      const savedDim = saved.find((item) => item.id === dim.id);
+      const dimOwner = state.dimensions.find((item) => item.id === dim.id)?.owner ?? 'manual';
+      const seeded = asBoolean(args.reseed) === true ? db.seedDimensionTopic(dim.id, topic) : null;
+      return {
+        dimension: {
+          id: savedDim?.id ?? dim.id,
+          name: savedDim?.name ?? dim.name,
+          topic: savedDim?.topic ?? topic,
+          owner: savedDim?.owner ?? dimOwner,
+        },
+        seeded,
+      };
+    }
+    case 'seed_axis_from_topic': {
+      const key = asString(args.dimension)?.trim();
+      if (!key) throw toolError('dimension is required');
+      const state = db.getState();
+      const dim = findDimension(state.dimensions, key);
+      const override = asString(args.topic)?.trim();
+      const result = db.seedDimensionTopic(dim.id, override);
+      return {
+        dimension: {
+          id: dim.id,
+          name: dim.name,
+          topic: result.topic,
+        },
+        ...result,
+      };
+    }
+    case 'rate_card_topic': {
+      const selector = selectorFrom(args);
+      const key = asString(args.dimension)?.trim();
+      if (!key) throw toolError('dimension is required');
+      const stanceRaw = asString(args.stance)?.trim().toLowerCase();
+      if (stanceRaw !== 'support' && stanceRaw !== 'oppose' && stanceRaw !== 'neutral') {
+        throw toolError('stance must be support, oppose or neutral');
+      }
+      const stance: EloStance = stanceRaw;
+      const state = db.getState();
+      const dim = findDimension(state.dimensions, key);
+      const card = db.getCard(selector);
+      if (!card) throw toolError('Card not found');
+      const before = Number.isFinite(card.values[dim.id]) ? card.values[dim.id] : 0;
+      const weight = asNumber(args.weight) ?? 1;
+      const value = applyCenteredElo(before, stance, weight);
+      const updatedCard = db.updateCard(card.id, { values: { [dim.id]: value } });
+      return {
+        card: {
+          id: updatedCard.id,
+          title: updatedCard.title,
+          path: updatedCard.path,
+        },
+        dimension: {
+          id: dim.id,
+          name: dim.name,
+          topic: dim.topic ?? '',
+        },
+        stance,
+        before,
+        value,
+        cardValues: updatedCard.values,
+      };
     }
     default:
       throw toolError(`Unknown tool: ${name}`);

@@ -459,9 +459,10 @@ export async function syncKnowledgeBase(
   const sync = options.dryRun
     ? null
     : db.applySync(scan.cards, {
-        autoDimensions: scan.autoDimensions,
+        // Topic ELO axes are manual/topic-owned; legacy auto-* rankings are no longer synced.
+        autoDimensions: [],
         archiveMissing: options.archiveMissing !== false,
-        defaultView: { dimX: 'auto-time', dimY: 'auto-size' },
+        defaultView: { dimX: 'topic-livestream', dimY: 'topic-geopolitics' },
       });
   return { ...scan, sync };
 }

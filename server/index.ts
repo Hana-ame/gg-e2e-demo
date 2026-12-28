@@ -295,14 +295,26 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     }
     const dimensions: Dimension[] = list.map((item, index) => {
       const row = item && typeof item === 'object' && !Array.isArray(item) ? (item as Record<string, unknown>) : {};
+      const topic = typeof row.topic === 'string' ? row.topic.trim() : '';
       return {
         id: String(row.id ?? `dim-${index}`),
         name: String(row.name ?? `维度 ${index + 1}`),
         color: String(row.color ?? '#9db3ac'),
         owner: row.owner === 'auto' ? 'auto' : 'manual',
+        ...(topic ? { topic } : {}),
       };
     });
     sendJson(res, 200, { dimensions: db.setDimensions(dimensions) });
+    return;
+  }
+
+  const seedTopicMatch = url.pathname.match(/^\/api\/dimensions\/([^/]+)\/seed-topic$/);
+  if (seedTopicMatch && req.method === 'POST') {
+    const dimensionId = decodeURIComponent(seedTopicMatch[1]);
+    const raw = await readJsonBody(req).catch(() => ({}));
+    const record = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+    const topicOverride = typeof record.topic === 'string' ? record.topic : undefined;
+    sendJson(res, 200, db.seedDimensionTopic(dimensionId, topicOverride));
     return;
   }
 

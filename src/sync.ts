@@ -20,7 +20,8 @@ function dimensionsEqual(left: Dimension[], right: Dimension[]): boolean {
       a.id !== b.id ||
       a.name !== b.name ||
       a.color !== b.color ||
-      (a.owner ?? 'manual') !== (b.owner ?? 'manual')
+      (a.owner ?? 'manual') !== (b.owner ?? 'manual') ||
+      (a.topic ?? '') !== (b.topic ?? '')
     ) {
       return false;
     }

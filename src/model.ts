@@ -2,9 +2,46 @@ export type Dimension = {
   id: string;
   name: string;
   color: string;
-  /** auto = recomputed by the offline scanner; manual = owned by the user. */
+  /** auto = legacy offline scanner axis; manual = user/topic owned. */
   owner?: 'auto' | 'manual';
+  /** Selected topic for a zero-centered ELO axis (e.g. "livestream 直播"). */
+  topic?: string;
 };
+
+export type EloStance = 'support' | 'oppose' | 'neutral';
+
+/** Standard Elo K-factor; ratings are centered on 0 (orthogonal / neutral anchor). */
+export const ELO_K = 32;
+export const ELO_CENTER = 0;
+
+/** Expected score of `rating` against `opponent` (default neutral anchor 0). */
+export function eloExpectedScore(rating: number, opponent = ELO_CENTER): number {
+  const safeRating = Number.isFinite(rating) ? rating : 0;
+  return 1 / (1 + 10 ** ((opponent - safeRating) / 400));
+}
+
+/**
+ * One topic-axis Elo update against the neutral center (0):
+ * - support (关注): win against neutral -> positive shift
+ * - oppose (反向关注): loss against neutral -> negative shift
+ * - neutral (完全正交): reset to 0 (center)
+ */
+export function applyCenteredElo(
+  current: number,
+  stance: EloStance,
+  weight = 1,
+): number {
+  if (stance === 'neutral') return ELO_CENTER;
+  const safe = Number.isFinite(current) ? current : ELO_CENTER;
+  const score = stance === 'support' ? 1 : 0;
+  const games = Math.max(1, Math.min(20, Math.trunc(Number.isFinite(weight) ? weight : 1)));
+  let rating = safe;
+  for (let i = 0; i < games; i += 1) {
+    const expected = eloExpectedScore(rating, ELO_CENTER);
+    rating += ELO_K * (score - expected);
+  }
+  return Math.round(rating * 100) / 100;
+}
 
 /**
  * A knowledge card is only a lightweight pointer: title + path + short summary.
@@ -99,7 +136,11 @@ export type PairProjection = ScreenProjection & {
   atInfinity: boolean;
 };
 
-export const SPHERE_SCALE = 1;
+/**
+ * Value-space scale mapped to the unit sphere's equator. Topic ELO ratings are
+ * centered on 0, so ±200 Elo lands on the equator at the initial view.
+ */
+export const SPHERE_SCALE = 200;
 export const BASE_FOCAL_SCALE = 400;
 export const INITIAL_ZOOM = 0.55;
 export const MIN_ZOOM = 0.2;
@@ -372,10 +413,11 @@ export function createInitialCamera(): Camera {
  * Step 1: Inverse-stereographic mapping of ONE pair (a, b) onto the unit sphere S².
  *
  *   u = a / s,  v = b / s,  r² = u² + v²
- *   P = ( 2u / (1 + r²),  2v / (1 + r²),  (1 - r²) / (1 + r²) )
+ *   P = ( 2u / (1 + r²),  2v / (1 + r²),  (r² - 1) / (1 + r²) )
  *
- * - (0, 0)  -> North pole (0, 0, +1)  [point at infinity ∞]
- * - ±large  -> South pole (0, 0, -1)  [origin of the default stereographic view]
+ * Zero-centered convention (topic ELO axes):
+ * - (0, 0)  -> South pole (0, 0, -1)  [center of the default projection view]
+ * - ±large  -> North pole (0, 0, +1)  [point at infinity, clipped by default camera]
  * - azimuth atan2(b, a) is preserved on every parallel
  */
 export function pairToSphere(a: number, b: number, scale = SPHERE_SCALE): Vec3 {
@@ -384,13 +426,13 @@ export function pairToSphere(a: number, b: number, scale = SPHERE_SCALE): Vec3 {
   const u = safeA / scale;
   const v = safeB / scale;
   const r2 = u * u + v * v;
-  if (!Number.isFinite(r2)) return { x: 0, y: 0, z: -1 };
-  if (r2 < 1e-24) return { x: 0, y: 0, z: 1 };
+  if (!Number.isFinite(r2)) return { x: 0, y: 0, z: 1 };
+  if (r2 < 1e-24) return { x: 0, y: 0, z: -1 };
   const denom = 1 + r2;
   return {
     x: (2 * u) / denom,
     y: (2 * v) / denom,
-    z: (1 - r2) / denom,
+    z: (r2 - 1) / denom,
   };
 }
 
@@ -404,9 +446,10 @@ export function sphereToPair(p: Vec3, scale = SPHERE_SCALE): { a: number; b: num
   const y = p.y / len;
   const z = p.z / len;
 
-  if (1 - z < 1e-9) return { a: 0, b: 0 };
+  // South pole = zero center (orthogonal anchor).
+  if (1 + z < 1e-9) return { a: 0, b: 0 };
 
-  const denom = 1 + z;
+  const denom = 1 - z;
   if (denom < 1e-10) {
     const angle = Math.atan2(y, x);
     return {
@@ -546,8 +589,8 @@ export function projectPairField(
   for (let i = 0; i < n; i += 1) {
     const rawA = as[i];
     const rawB = bs[i];
-    const a = Number.isFinite(rawA) ? rawA : 0;
-    const b = Number.isFinite(rawB) ? rawB : 0;
+    const a = (Number.isFinite(rawA) ? rawA : 0) / SPHERE_SCALE;
+    const b = (Number.isFinite(rawB) ? rawB : 0) / SPHERE_SCALE;
     const r2 = a * a + b * b;
     const atInfinity = r2 < 1e-24;
     let px: number;
@@ -556,12 +599,12 @@ export function projectPairField(
     if (atInfinity) {
       px = 0;
       py = 0;
-      pz = 1;
+      pz = -1;
     } else {
       const denom = 1 + r2;
       px = (2 * a) / denom;
       py = (2 * b) / denom;
-      pz = (1 - r2) / denom;
+      pz = (r2 - 1) / denom;
     }
     const tx = 2 * (qy * pz - qz * py);
     const ty = 2 * (qz * px - qx * pz);
@@ -598,8 +641,8 @@ export function inversePair(
   metrics: ViewportMetrics,
 ): { a: number; b: number } {
   const sphere = unprojectScreenToSphere(screenX, screenY, camera, metrics);
-  // Snap cleanly to (0, 0) when dragging directly onto the visible ∞ pole.
-  if (1 - sphere.z < 1e-4) {
+  // Snap cleanly to (0, 0) only when the cursor is essentially exactly on the center pole.
+  if (1 + sphere.z < 1e-9) {
     return { a: 0, b: 0 };
   }
   return sphereToPair(sphere);
@@ -640,11 +683,11 @@ export function projectText(
 
 export function createDefaultState(): CanvasState {
   const dimensions: Dimension[] = [
-    { id: 'dim-semantic', name: '语义', color: DIMENSION_COLORS[0] },
-    { id: 'dim-time', name: '时间', color: DIMENSION_COLORS[1] },
-    { id: 'dim-mood', name: '情绪', color: DIMENSION_COLORS[2] },
-    { id: 'dim-link', name: '关联', color: DIMENSION_COLORS[3] },
-    { id: 'dim-source', name: '来源', color: DIMENSION_COLORS[4] },
+    { id: 'dim-semantic', name: '语义', color: DIMENSION_COLORS[0], topic: '语义' },
+    { id: 'dim-time', name: '时间', color: DIMENSION_COLORS[1], topic: '时间' },
+    { id: 'dim-mood', name: '情绪', color: DIMENSION_COLORS[2], topic: '情绪' },
+    { id: 'dim-link', name: '关联', color: DIMENSION_COLORS[3], topic: '关联' },
+    { id: 'dim-source', name: '来源', color: DIMENSION_COLORS[4], topic: '来源' },
   ];
 
   const texts: TextItem[] = [
@@ -682,9 +725,9 @@ export function createDefaultState(): CanvasState {
     },
     {
       id: 'text-infinity',
-      title: '无穷远点 ∞',
+      title: '中心 0 样本',
       path: 'notes/infinity-pole.md',
-      summary: '映射的两个维度都为 0 时落在黎曼球北极 ∞，是待整理收件箱。',
+      summary: '映射的两个话题轴都为 0（完全正交）时，位于画布中心并聚合成一个点。',
       sourceHash: '',
       createdAt: 3,
       updatedAt: 3,
@@ -698,9 +741,9 @@ export function createDefaultState(): CanvasState {
     },
     {
       id: 'text-collapse',
-      title: '大数汇聚点',
+      title: '大数端样本',
       path: 'notes/south-pole.md',
-      summary: '正大数与负大数都会汇聚到南极，在默认球极投影下紧贴原点。',
+      summary: '正大数与负大数都会趋向黎曼球 ∞ 极；默认视角主要展开 0 中心附近的 ELO 值。',
       sourceHash: '',
       createdAt: 4,
       updatedAt: 4,
@@ -716,7 +759,7 @@ export function createDefaultState(): CanvasState {
       id: 'text-slow',
       title: '微弱信号',
       path: 'notes/weak-signal.md',
-      summary: '绝对值较小但非零的坐标远离原点，靠近无穷远点方向。',
+      summary: '0 附近的坐标靠近画布中心，随 ELO 绝对值增大向外展开。',
       sourceHash: '',
       createdAt: 5,
       updatedAt: 5,
@@ -1150,8 +1193,9 @@ export function normalizeState(raw: unknown): CanvasState {
         ? item.color
         : dimensionColorAt(dimensions.length);
     const owner: Dimension['owner'] = item.owner === 'auto' ? 'auto' : 'manual';
+    const topic = typeof item.topic === 'string' ? item.topic.trim() : '';
     seenDimIds.add(id);
-    dimensions.push({ id, name, color, owner });
+    dimensions.push({ id, name, color, owner, ...(topic ? { topic } : {}) });
   }
 
   if (dimensions.length < 2) return createDefaultState();

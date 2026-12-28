@@ -56,6 +56,28 @@ async function requestJson<T>(
   return (await response.json()) as T;
 }
 
+export type SeedTopicResponse = {
+  dimensionId: string;
+  topic: string;
+  matched: number;
+  total: number;
+};
+
+export async function seedDimensionTopic(
+  dimensionId: string,
+  topic?: string,
+): Promise<SeedTopicResponse> {
+  return requestJson<SeedTopicResponse>(
+    `/api/dimensions/${encodeURIComponent(dimensionId)}/seed-topic`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(topic === undefined ? {} : { topic }),
+    },
+    '按话题重算 ELO 失败',
+  );
+}
+
 export async function fetchCanvasState(signal?: AbortSignal): Promise<CanvasState> {
   return requestJson<CanvasState>(
     '/api/state',

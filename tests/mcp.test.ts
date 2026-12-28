@@ -95,6 +95,9 @@ test('MCP stdio server lists anchors, searches and modifies cards, positions and
       'set_card_position',
       'delete_card',
       'upsert_anchor',
+      'set_axis_topic',
+      'seed_axis_from_topic',
+      'rate_card_topic',
     ]) {
       assert.ok(names.includes(expected), `missing MCP tool ${expected}`);
     }
@@ -153,6 +156,49 @@ test('MCP stdio server lists anchors, searches and modifies cards, positions and
       }),
     );
     assert.equal((updated.card as JsonRecord).summary, 'MCP 更新摘要');
+
+    const axisTopic = parseToolPayload(
+      await request('tools/call', {
+        name: 'set_axis_topic',
+        arguments: { dimension: 'dim-mood', topic: 'live 直播', name: '直播', reseed: true },
+      }),
+    );
+    assert.equal((axisTopic.dimension as JsonRecord).topic, 'live 直播');
+    assert.ok(axisTopic.seeded);
+
+    const seededAgain = parseToolPayload(
+      await request('tools/call', {
+        name: 'seed_axis_from_topic',
+        arguments: { dimension: '直播' },
+      }),
+    );
+    assert.equal(seededAgain.topic, 'live 直播');
+    assert.ok(typeof seededAgain.matched === 'number');
+
+    const supportVote = parseToolPayload(
+      await request('tools/call', {
+        name: 'rate_card_topic',
+        arguments: { path: 'notes/mcp-test.md', dimension: '直播', stance: 'support' },
+      }),
+    );
+    assert.equal(supportVote.before, 0);
+    assert.equal(supportVote.value, 16);
+
+    const opposeVote = parseToolPayload(
+      await request('tools/call', {
+        name: 'rate_card_topic',
+        arguments: { path: 'notes/mcp-test.md', dimension: '直播', stance: 'oppose', weight: 2 },
+      }),
+    );
+    assert.ok((opposeVote.value as number) < 16);
+
+    const neutralVote = parseToolPayload(
+      await request('tools/call', {
+        name: 'rate_card_topic',
+        arguments: { path: 'notes/mcp-test.md', dimension: '直播', stance: 'neutral' },
+      }),
+    );
+    assert.equal(neutralVote.value, 0);
 
     const anchor = parseToolPayload(
       await request('tools/call', {
@@ -234,13 +280,15 @@ test('MCP stdio server lists anchors, searches and modifies cards, positions and
     const recallSphere = parseToolPayload(
       await request('tools/call', {
         name: 'recall_at',
-        arguments: { dimX: 'dim-semantic', dimY: 'dim-time', a: 210, b: 0, top_k: 5, metric: 'sphere' },
+        arguments: { dimX: 'dim-semantic', dimY: 'dim-time', a: 210, b: 0, top_k: 20, metric: 'sphere' },
       }),
     );
     assert.equal(recallSphere.metric, 'sphere');
     const sphPaths = (recallSphere.items as Array<JsonRecord>).map((item) => item.path as string);
     assert.equal(sphPaths[0], 'notes/ext-pos.md');
-    assert.ok(sphPaths.indexOf('notes/ext-neg.md') < sphPaths.indexOf('notes/ext-mid.md'));
+    const sphMid = sphPaths.indexOf('notes/ext-mid.md');
+    const sphNeg = sphPaths.indexOf('notes/ext-neg.md');
+    assert.ok(sphMid >= 0 && sphNeg >= 0 && sphMid < sphNeg);
   } finally {
     child.stdin.end();
     child.kill();

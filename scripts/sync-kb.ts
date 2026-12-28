@@ -2,6 +2,7 @@ import { existsSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { openCanvasDb } from '../server/db.ts';
 import { scanKnowledgeBase, syncKnowledgeBase } from '../server/kb-sync.ts';
+import { DEFAULT_TOPIC_DIMENSIONS } from '../server/topic-elo.ts';
 
 function argValue(name: string): string | undefined {
   const index = process.argv.indexOf(name);
@@ -67,12 +68,11 @@ async function main(): Promise<void> {
       onProgress,
     });
     if (fresh) {
-      const dims = db.getState().dimensions;
-      if (!dims.some((dim) => dim.id === 'manual-focus')) {
-        db.setDimensions([
-          ...dims,
-          { id: 'manual-focus', name: '关注', color: '#b09a9a', owner: 'manual' },
-        ]);
+      db.setDimensions(DEFAULT_TOPIC_DIMENSIONS);
+      db.setView({ dimX: DEFAULT_TOPIC_DIMENSIONS[0].id, dimY: DEFAULT_TOPIC_DIMENSIONS[1].id });
+      for (const dim of DEFAULT_TOPIC_DIMENSIONS) {
+        const seeded = db.seedDimensionTopic(dim.id);
+        console.log(`[sync-kb] seeded ${dim.id} topic="${seeded.topic}" matched=${seeded.matched}/${seeded.total}`);
       }
     }
     const stats = db.getStats();
