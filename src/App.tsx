@@ -31,6 +31,7 @@ import { diffCanvasState, hasCanvasDiff } from './sync';
 import {
   addDimensionToState,
   BASE_FOCAL_SCALE,
+  buildVisualEncoding,
   CARD_SUMMARY_MAX_LENGTH,
   computeAnchorRecall,
   createAgentAnchor,
@@ -45,11 +46,13 @@ import {
   roundValue,
   type AgentAnchor,
   type CanvasState,
+  type RecallMetric,
   type Selection,
   type TextItem,
   type Vec3,
   type ViewportMetrics,
 } from './model';
+import { RelatedGraphCanvas } from './RelatedGraphCanvas';
 import {
   SphereCanvas,
   type RotationDirection,
@@ -185,6 +188,8 @@ export default function App() {
   const [selection, setSelection] = useState<Selection>(null);
   const [relatedCards, setRelatedCards] = useState<RemoteCard[]>([]);
   const [scopeMode, setScopeMode] = useState<'all' | 'indexes' | 'related'>('indexes');
+  const [relatedViewMode, setRelatedViewMode] = useState<'graph' | 'sphere'>('graph');
+  const [recallMetric, setRecallMetric] = useState<RecallMetric>('value');
   const [relatedLoading, setRelatedLoading] = useState(false);
   const [cardPreview, setCardPreview] = useState<{
     id: string;
@@ -415,9 +420,8 @@ export default function App() {
       return;
     }
     const controller = new AbortController();
-    setRelatedCards([]);
     setRelatedLoading(true);
-    fetchRelatedCards(selectedText.id, 8, controller.signal)
+    fetchRelatedCards(selectedText.id, 24, controller.signal)
       .then((response) => {
         if (!controller.signal.aborted) setRelatedCards(response.items);
       })
@@ -446,6 +450,14 @@ export default function App() {
     }
   };
 
+  const indexCardCount = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < state.texts.length; i += 1) {
+      if (state.texts[i].path.startsWith('indexes/')) count += 1;
+    }
+    return count;
+  }, [state.texts]);
+
   const displayedTexts = useMemo(() => {
     if (scopeMode === 'indexes') {
       return state.texts.filter((text) => text.path.startsWith('indexes/'));
@@ -459,6 +471,11 @@ export default function App() {
     }
     return state.texts;
   }, [state.texts, scopeMode, selectedText, relatedCards]);
+
+  const visualEncoding = useMemo(
+    () => buildVisualEncoding(displayedTexts),
+    [displayedTexts],
+  );
 
   const selectedClusterTexts = useMemo(() => {
     if (!selectedClusterIds) return [] as TextItem[];
@@ -582,7 +599,13 @@ export default function App() {
   const focusSearchCard = (card: RemoteCard, preserveScope = false) => {
     const text = textById.get(card.id);
     if (!text) return;
-    if (!preserveScope) setScopeMode('all');
+    if (!preserveScope) {
+      setScopeMode((current) => {
+        if (current === 'indexes' && text.path.startsWith('indexes/')) return 'indexes';
+        if (current === 'related') return 'related';
+        return 'all';
+      });
+    }
     setRotationDirection(null);
     setSelection({ kind: 'text', id: text.id });
     setSelectedClusterIds(null);
@@ -735,8 +758,8 @@ export default function App() {
   };
 
   const recallRows = useMemo(
-    () => (selectedAgent ? computeAnchorRecall(state, selectedAgent) : []),
-    [selectedAgent, state.texts, state.view.dimX, state.view.dimY],
+    () => (selectedAgent ? computeAnchorRecall(state, selectedAgent, recallMetric) : []),
+    [selectedAgent, state.texts, state.view.dimX, state.view.dimY, recallMetric],
   );
 
   useEffect(() => {
@@ -775,27 +798,38 @@ export default function App() {
       )}
 
       <div ref={canvasRootRef} className="canvas-root">
-        <SphereCanvas
-          ref={sphereRef}
-          texts={displayedTexts}
-          agents={state.agents}
-          dimensions={state.dimensions}
-          dimX={axisDimX}
-          dimY={axisDimY}
-          metrics={metrics}
-          selectedTextId={selectedText ? selectedText.id : null}
-          selectedAgentId={selectedAgentId}
-          highlightTextId={highlightTextId}
-          rotationDirection={rotationDirection}
-          cardDragEnabled={axisDimX?.owner !== 'auto' && axisDimY?.owner !== 'auto'}
-          onStopRotation={stopRotation}
-          onSelectText={handleSelectText}
-          onSelectCluster={handleSelectCluster}
-          onSelectAnchor={selectAnchor}
-          onClearSelection={handleClearSelection}
-          onCommitCardPosition={handleCommitCardPosition}
-          onCommitAnchorPosition={handleCommitAnchorPosition}
-        />
+        {scopeMode === 'related' && selectedText && relatedViewMode === 'graph' ? (
+          <RelatedGraphCanvas
+            centerText={selectedText}
+            relatedCards={relatedCards}
+            allTextsById={textById}
+            metrics={metrics}
+            loading={relatedLoading}
+            onSelectText={handleSelectText}
+          />
+        ) : (
+          <SphereCanvas
+            ref={sphereRef}
+            texts={displayedTexts}
+            agents={state.agents}
+            dimensions={state.dimensions}
+            dimX={axisDimX}
+            dimY={axisDimY}
+            metrics={metrics}
+            selectedTextId={selectedText ? selectedText.id : null}
+            selectedAgentId={selectedAgentId}
+            highlightTextId={highlightTextId}
+            rotationDirection={rotationDirection}
+            cardDragEnabled={axisDimX?.owner !== 'auto' && axisDimY?.owner !== 'auto'}
+            onStopRotation={stopRotation}
+            onSelectText={handleSelectText}
+            onSelectCluster={handleSelectCluster}
+            onSelectAnchor={selectAnchor}
+            onClearSelection={handleClearSelection}
+            onCommitCardPosition={handleCommitCardPosition}
+            onCommitAnchorPosition={handleCommitAnchorPosition}
+          />
+        )}
       </div>
 
       <header className="topbar" data-interactive>
@@ -848,11 +882,31 @@ export default function App() {
                 aria-label="画布显示范围"
                 title="全部 27k / 索引骨架 / 当前卡片的相关子图"
               >
-                <option value="indexes">索引骨架 · {state.texts.filter((text) => text.path.startsWith('indexes/')).length}</option>
+                <option value="indexes">索引骨架 · {indexCardCount}</option>
                 <option value="related">相关子图 · 当前卡</option>
                 <option value="all">全部 · {state.texts.length}</option>
               </select>
             </label>
+            {scopeMode === 'related' && selectedText && (
+              <div className="segmented-mini" role="group" aria-label="相关子图视图">
+                <button
+                  type="button"
+                  className={relatedViewMode === 'graph' ? 'is-active' : ''}
+                  onClick={() => setRelatedViewMode('graph')}
+                  title="以当前卡为中心的 2D 局部关系图"
+                >
+                  关系图
+                </button>
+                <button
+                  type="button"
+                  className={relatedViewMode === 'sphere' ? 'is-active' : ''}
+                  onClick={() => setRelatedViewMode('sphere')}
+                  title="在黎曼球面上查看相关子图"
+                >
+                  球面
+                </button>
+              </div>
+            )}
           </div>
           <div className="toolbar">
             <button type="button" className="btn primary" onClick={addText}>
@@ -885,8 +939,29 @@ export default function App() {
         </div>
       </header>
 
+      {visualEncoding.categories.length > 0 && (
+        <div className="canvas-legend" aria-label="画布视觉编码图例">
+          <div className="legend-items">
+            {visualEncoding.categories.map((cat) => (
+              <span key={cat.key} className="legend-item">
+                <i className="legend-dot" style={{ background: cat.color }} />
+                <span>{cat.label}</span>
+                <em>{cat.count.toLocaleString()}</em>
+              </span>
+            ))}
+          </div>
+          <span className="legend-size-note">
+            {scopeMode === 'related' && selectedText && relatedViewMode === 'graph'
+              ? '实线=直链 · 虚线=二跳/共引/同标签 · 点大小=入链数'
+              : '点大小 = 入链数 (inLinks)'}
+          </span>
+        </div>
+      )}
+
       <div className="canvas-hint">
-        拖空白旋转 · 滚轮以鼠标为中心缩放（马赛克随缩放连贯放缩）· 点像素展开折叠列表 · 拖已选点/锚点反算
+        {scopeMode === 'related' && selectedText && relatedViewMode === 'graph'
+          ? '拖空白平移 · 滚轮缩放 · 双击复位 · 点击节点切换中心卡 · 悬停节点看详情'
+          : '拖空白旋转 · 滚轮以鼠标为中心缩放（马赛克随缩放连贯放缩）· 点像素展开折叠列表 · 拖已选点/锚点反算'}
       </div>
 
       <div className="rotate-controls" role="group" aria-label="缓慢旋转">
@@ -1420,10 +1495,30 @@ export default function App() {
 
             <div className="section-title">
               <span>锚点召回</span>
-              <span className="section-meta">
-                {recallRows.length} 条 · 球面角距由近到远
-              </span>
+              <div className="segmented-mini" role="group" aria-label="召回距离度量">
+                <button
+                  type="button"
+                  className={recallMetric === 'value' ? 'is-active' : ''}
+                  onClick={() => setRecallMetric('value')}
+                  title="单调分位/数值距离（不会把正负大数混在一起）"
+                >
+                  数值分位
+                </button>
+                <button
+                  type="button"
+                  className={recallMetric === 'sphere' ? 'is-active' : ''}
+                  onClick={() => setRecallMetric('sphere')}
+                  title="黎曼球面大圆角距"
+                >
+                  球面角距
+                </button>
+              </div>
             </div>
+            <p className="micro-note">
+              {recallMetric === 'value'
+                ? `${recallRows.length} 条 · 按 atan 分位距离排序（±大数分离）`
+                : `${recallRows.length} 条 · 按黎曼球面大圆角距排序`}
+            </p>
             <div className="recall-list">
               {recallRows.length === 0 && (
                 <div className="empty-note">地图上还没有知识卡片。</div>
@@ -1458,7 +1553,9 @@ export default function App() {
                         {row.text.title || '未命名卡片'}
                       </span>
                       <span className="recall-score">
-                        {row.distance.toFixed(2)} rad
+                        {recallMetric === 'value'
+                          ? row.distance.toFixed(3)
+                          : `${row.distance.toFixed(2)} rad`}
                       </span>
                     </div>
                     {row.text.path.trim() && (

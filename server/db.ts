@@ -376,7 +376,7 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
     'INSERT INTO card_fts (card_id, title, path, summary, tags) VALUES (?, ?, ?, ?, ?)',
   );
   const deleteFts = db.prepare('DELETE FROM card_fts WHERE card_id = ?');
-  const clearLinks = db.prepare('DELETE FROM card_links');
+  const clearLinks = db.prepare("DELETE FROM card_links WHERE kind != 'manual'");
   const clearTags = db.prepare('DELETE FROM card_tags');
   const insertLink = db.prepare(
     `INSERT OR REPLACE INTO card_links (source_card_id, target_path, target_card_id, kind)
@@ -392,7 +392,7 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
   const selectAllFtsRows = db.prepare(
     `SELECT c.id, c.title, c.path, c.summary,
             COALESCE((SELECT group_concat(t.tag, ' ') FROM card_tags t WHERE t.card_id = c.id), '') AS tags
-     FROM cards c WHERE c.archived = 0`,
+     FROM cards c`,
   );
 
   function writeFtsForCard(cardId: string): void {
@@ -650,18 +650,80 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
       }
     }
 
-    const texts: TextItem[] = rows.map((row) => ({
-      id: row.id,
-      title: row.title,
-      path: row.path,
-      summary: row.summary,
-      sourceHash: row.source_hash,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      values:
-        valuesByCard.get(row.id) ??
-        Object.fromEntries(dimensions.map((dim) => [dim.id, 0])),
-    }));
+    const inLinksByCard = new Map<string, number>();
+    const outLinksByCard = new Map<string, number>();
+    const primaryTagByCard = new Map<string, string>();
+    if (rows.length > 0) {
+      // One scan over card_links computes both degrees (active source/target only).
+      const activeIds = new Set(rows.map((row) => row.id));
+      const linkRows = db
+        .prepare(
+          `SELECT source_card_id, target_card_id
+           FROM card_links
+           WHERE target_card_id IS NOT NULL`,
+        )
+        .all() as Array<{ source_card_id: string; target_card_id: string }>;
+      for (const link of linkRows) {
+        if (activeIds.has(link.source_card_id)) {
+          inLinksByCard.set(link.target_card_id, (inLinksByCard.get(link.target_card_id) ?? 0) + 1);
+        }
+        if (activeIds.has(link.target_card_id)) {
+          outLinksByCard.set(link.source_card_id, (outLinksByCard.get(link.source_card_id) ?? 0) + 1);
+        }
+      }
+
+      // Pick one grouping-friendly primaryTag per card: a non-stop tag (<= max(20, 8% of
+      // active corpus)) shared by the most peers. Ubiquitous tags like bilibili/video are
+      // skipped entirely so they cannot collapse most of the library into one color.
+      const allCardTags = db
+        .prepare(
+          `SELECT ct.card_id, ct.tag
+           FROM card_tags ct
+           INNER JOIN cards c ON c.id = ct.card_id AND c.archived = 0`,
+        )
+        .all() as Array<{ card_id: string; tag: string }>;
+      const tagFreq = new Map<string, number>();
+      for (const r of allCardTags) {
+        tagFreq.set(r.tag, (tagFreq.get(r.tag) ?? 0) + 1);
+      }
+      const stopCap =
+        rows.length > 20 ? Math.max(20, Math.floor(rows.length * 0.08)) : rows.length;
+      const bestFreqByCard = new Map<string, number>();
+      for (const r of allCardTags) {
+        const freq = tagFreq.get(r.tag) ?? 1;
+        if (freq > stopCap) continue;
+        const prev = bestFreqByCard.get(r.card_id);
+        if (
+          prev === undefined ||
+          freq > prev ||
+          (freq === prev && r.tag < (primaryTagByCard.get(r.card_id) ?? ''))
+        ) {
+          bestFreqByCard.set(r.card_id, freq);
+          primaryTagByCard.set(r.card_id, r.tag);
+        }
+      }
+    }
+
+    const texts: TextItem[] = rows.map((row) => {
+      const inLinks = inLinksByCard.get(row.id) ?? 0;
+      const outLinks = outLinksByCard.get(row.id) ?? 0;
+      const primaryTag = primaryTagByCard.get(row.id);
+      return {
+        id: row.id,
+        title: row.title,
+        path: row.path,
+        summary: row.summary,
+        sourceHash: row.source_hash,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        values:
+          valuesByCard.get(row.id) ??
+          Object.fromEntries(dimensions.map((dim) => [dim.id, 0])),
+        inLinks,
+        outLinks,
+        ...(primaryTag ? { primaryTag } : {}),
+      };
+    });
 
     const agents: AgentAnchor[] = (selectAnchors.all() as AnchorRow[]).map((row) => {
       const pair = ensureDistinctPair(dimensions, row.dim_x, row.dim_y);
@@ -881,12 +943,14 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
       fromClause = 'FROM card_fts JOIN cards c ON c.id = card_fts.card_id';
       whereClauses.push('card_fts MATCH ?');
       params.push(ftsExpression);
-    } else if (query) {
-      const like = `%${escapeLike(query)}%`;
-      whereClauses.push(
-        "(c.title LIKE ? ESCAPE '\\' OR c.path LIKE ? ESCAPE '\\' OR c.summary LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM card_tags lt WHERE lt.card_id = c.id AND lt.tag LIKE ? ESCAPE '\\'))",
-      );
-      params.push(like, like, like, like);
+    } else if (terms.length > 0) {
+      for (const term of terms) {
+        const like = `%${escapeLike(term)}%`;
+        whereClauses.push(
+          "(c.title LIKE ? ESCAPE '\\' OR c.path LIKE ? ESCAPE '\\' OR c.summary LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM card_tags lt WHERE lt.card_id = c.id AND lt.tag LIKE ? ESCAPE '\\'))",
+        );
+        params.push(like, like, like, like);
+      }
     }
     whereClauses.push(...filters);
     params.push(...filterParams);
@@ -927,7 +991,7 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
     const limit = Math.min(50, Math.max(1, Math.trunc(options.limit ?? 15)));
     const neighbors = new Map<string, { score: number; reasons: Set<string> }>();
     const addScore = (id: string | null | undefined, score: number, reason: string) => {
-      if (!id || id === sourceId) return;
+      if (!id || id === sourceId || score <= 0) return;
       const entry = neighbors.get(id) ?? { score: 0, reasons: new Set<string>() };
       entry.score += score;
       entry.reasons.add(reason);
@@ -936,16 +1000,25 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
 
     const outRows = db
       .prepare(
-        `SELECT target_card_id, target_path FROM card_links
-         WHERE source_card_id = ? AND target_card_id IS NOT NULL`,
+        `SELECT l.target_card_id, l.target_path
+         FROM card_links l
+         INNER JOIN cards c ON c.id = l.target_card_id AND c.archived = 0
+         WHERE l.source_card_id = ? AND l.target_card_id IS NOT NULL`,
       )
       .all(sourceId) as Array<{ target_card_id: string; target_path: string }>;
     const backRows = db
-      .prepare('SELECT source_card_id FROM card_links WHERE target_card_id = ?')
+      .prepare(
+        `SELECT l.source_card_id
+         FROM card_links l
+         INNER JOIN cards c ON c.id = l.source_card_id AND c.archived = 0
+         WHERE l.target_card_id = ?`,
+      )
       .all(sourceId) as Array<{ source_card_id: string }>;
 
+    const outSet = new Set<string>();
     const hop1 = new Set<string>();
     for (const row of outRows) {
+      outSet.add(row.target_card_id);
       hop1.add(row.target_card_id);
       addScore(row.target_card_id, 4, 'links_to');
     }
@@ -954,53 +1027,161 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
       addScore(row.source_card_id, 4, 'linked_by');
     }
 
-    const hop1Ids = [...hop1].filter((id) => id !== sourceId).slice(0, 80);
-    for (const group of chunks(hop1Ids, 300)) {
+    // Measure degree of 1-hop neighbors to dampen high-indegree hubs and prevent
+    // mega-index pages from flooding 2-hop & co-citation candidates.
+    const hop1All = [...hop1].filter((id) => id !== sourceId);
+    const hubDegree = new Map<string, number>();
+    if (hop1All.length > 0) {
+      for (const group of chunks(hop1All, 300)) {
+        const ph = group.map(() => '?').join(',');
+        const degIn = db
+          .prepare(
+            `SELECT target_card_id AS id, COUNT(*) AS n FROM card_links
+             WHERE target_card_id IN (${ph}) GROUP BY target_card_id`,
+          )
+          .all(...group) as Array<{ id: string; n: number }>;
+        for (const r of degIn) hubDegree.set(r.id, (hubDegree.get(r.id) ?? 0) + r.n);
+        const degOut = db
+          .prepare(
+            `SELECT source_card_id AS id, COUNT(*) AS n FROM card_links
+             WHERE source_card_id IN (${ph}) AND target_card_id IS NOT NULL GROUP BY source_card_id`,
+          )
+          .all(...group) as Array<{ id: string; n: number }>;
+        for (const r of degOut) hubDegree.set(r.id, (hubDegree.get(r.id) ?? 0) + r.n);
+      }
+    }
+
+    // Prioritize specific (low-degree) 1-hop bridges; skip ultra-hubs (>120 links) for 2-hop expansion.
+    const MAX_HUB_DEGREE = 120;
+    const hop1Bridges = hop1All
+      .filter((id) => (hubDegree.get(id) ?? 1) <= MAX_HUB_DEGREE)
+      .sort((a, b) => (hubDegree.get(a) ?? 1) - (hubDegree.get(b) ?? 1))
+      .slice(0, 60);
+
+    // Track per-candidate indirect (2-hop + co-citation) score with a hard cap < direct 1-hop (4.0).
+    const indirectScore = new Map<string, { score: number; reasons: Set<string> }>();
+    const addIndirect = (id: string | null | undefined, delta: number, reason: string) => {
+      if (!id || id === sourceId || delta <= 0) return;
+      const cur = indirectScore.get(id) ?? { score: 0, reasons: new Set<string>() };
+      cur.score = Math.min(2.6, cur.score + delta);
+      cur.reasons.add(reason);
+      indirectScore.set(id, cur);
+    };
+
+    for (const group of chunks(hop1Bridges, 200)) {
       if (group.length === 0) continue;
       const placeholders = group.map(() => '?').join(',');
       const secondOut = db
         .prepare(
           `SELECT l.source_card_id AS via, l.target_card_id AS target
            FROM card_links l
-           INNER JOIN cards c ON c.id = l.source_card_id AND c.archived = 0
-           WHERE l.source_card_id IN (${placeholders}) AND l.target_card_id IS NOT NULL`,
+           INNER JOIN cards tc ON tc.id = l.target_card_id AND tc.archived = 0
+           WHERE l.source_card_id IN (${placeholders}) AND l.target_card_id IS NOT NULL
+           LIMIT 2000`,
         )
         .all(...group) as Array<{ via: string; target: string }>;
-      for (const row of secondOut) addScore(row.target, 1.5, 'second_hop');
-      const secondIn = db
+      for (const row of secondOut) {
+        const deg = Math.max(1, hubDegree.get(row.via) ?? 1);
+        const damped = 1.5 / Math.sqrt(Math.max(1, deg / 4));
+        addIndirect(row.target, damped, 'second_hop');
+      }
+
+      // Exclude source's own outgoing targets from secondIn because cards linking to
+      // source's outgoing targets are already scored as co_citation (avoid double counting).
+      const backBridges = group.filter((id) => !outSet.has(id));
+      if (backBridges.length > 0) {
+        const backPh = backBridges.map(() => '?').join(',');
+        const secondIn = db
+          .prepare(
+            `SELECT l.target_card_id AS via, l.source_card_id AS source
+             FROM card_links l
+             INNER JOIN cards sc ON sc.id = l.source_card_id AND sc.archived = 0
+             WHERE l.target_card_id IN (${backPh})
+             LIMIT 2000`,
+          )
+          .all(...backBridges) as Array<{ via: string; source: string }>;
+        for (const row of secondIn) {
+          const deg = Math.max(1, hubDegree.get(row.via) ?? 1);
+          const damped = 1.5 / Math.sqrt(Math.max(1, deg / 4));
+          addIndirect(row.source, damped, 'second_hop_backlink');
+        }
+      }
+    }
+
+    // Co-citation over non-ultra-hub outgoing targets only, weighted by hub damping.
+    const coTargets = [...outSet]
+      .filter((id) => (hubDegree.get(id) ?? 1) <= MAX_HUB_DEGREE)
+      .slice(0, 60);
+    if (coTargets.length > 0) {
+      const coPh = coTargets.map(() => '?').join(',');
+      const coRows = db
         .prepare(
-          `SELECT l.target_card_id AS via, l.source_card_id AS source
+          `SELECT l.source_card_id AS id, l.target_card_id AS via
            FROM card_links l
-           INNER JOIN cards c ON c.id = l.source_card_id AND c.archived = 0
-           WHERE l.target_card_id IN (${placeholders})`,
+           INNER JOIN cards sc ON sc.id = l.source_card_id AND sc.archived = 0
+           WHERE l.target_card_id IN (${coPh}) AND l.source_card_id != ?
+           LIMIT 2500`,
         )
-        .all(...group) as Array<{ via: string; source: string }>;
-      for (const row of secondIn) addScore(row.source, 1.5, 'second_hop_backlink');
+        .all(...coTargets, sourceId) as Array<{ id: string; via: string }>;
+      const coByCard = new Map<string, { score: number; count: number }>();
+      for (const row of coRows) {
+        const deg = Math.max(1, hubDegree.get(row.via) ?? 1);
+        const damped = 1.1 / Math.sqrt(Math.max(1, deg / 4));
+        const cur = coByCard.get(row.id) ?? { score: 0, count: 0 };
+        cur.score += damped;
+        cur.count += 1;
+        coByCard.set(row.id, cur);
+      }
+      for (const [id, entry] of coByCard) {
+        addIndirect(id, entry.score, `co_citation:${entry.count}`);
+      }
+    }
+
+    for (const [id, entry] of indirectScore) {
+      for (const reason of entry.reasons) {
+        const cur = neighbors.get(id) ?? { score: 0, reasons: new Set<string>() };
+        cur.reasons.add(reason);
+        neighbors.set(id, cur);
+      }
+      const target = neighbors.get(id);
+      if (target) target.score += Math.round(entry.score * 100) / 100;
     }
 
     const sourceTags = (db
       .prepare('SELECT tag FROM card_tags WHERE card_id = ?')
       .all(sourceId) as Array<{ tag: string }>).map((row) => row.tag);
     if (sourceTags.length > 0) {
-      // Weight shared tags by rarity (IDF). Ubiquitous tags like "bilibili"
-      // must not turn every card in the library into a "related" card.
-      const totalTagged = (db.prepare('SELECT COUNT(*) AS n FROM cards WHERE archived = 0').get() as { n: number }).n;
+      // Weight shared tags by rarity (IDF) over active cards only.
+      // Skip ubiquitous tags (>8% of active corpus or >400 cards when corpus > 50).
+      const totalActive = (db.prepare('SELECT COUNT(*) AS n FROM cards WHERE archived = 0').get() as { n: number }).n;
+      const maxTagDocs = totalActive > 50 ? Math.max(400, Math.floor(totalActive * 0.08)) : totalActive;
+      const minIdf = totalActive > 20 ? 0.8 : 0.25;
       const tagPlaceholders = sourceTags.map(() => '?').join(',');
       const freqRows = db
-        .prepare(`SELECT tag, COUNT(*) AS n FROM card_tags WHERE tag IN (${tagPlaceholders}) GROUP BY tag`)
+        .prepare(
+          `SELECT ct.tag, COUNT(*) AS n
+           FROM card_tags ct
+           INNER JOIN cards c ON c.id = ct.card_id AND c.archived = 0
+           WHERE ct.tag IN (${tagPlaceholders})
+           GROUP BY ct.tag`,
+        )
         .all(...sourceTags) as Array<{ tag: string; n: number }>;
       const weights = new Map<string, number>();
       for (const row of freqRows) {
-        const weight = Math.min(2.5, Math.log((totalTagged + 1) / (row.n + 1)));
-        if (weight >= 0.25) weights.set(row.tag, weight);
+        if (totalActive > 50 && row.n > maxTagDocs) continue;
+        const weight = Math.min(2.5, Math.log((totalActive + 1) / (row.n + 1)));
+        if (weight >= minIdf) weights.set(row.tag, weight);
       }
       const rareTags = [...weights.keys()];
       if (rareTags.length > 0) {
         const rarePlaceholders = rareTags.map(() => '?').join(',');
         const sharedRows = db
           .prepare(
-            `SELECT card_id, tag FROM card_tags
-             WHERE tag IN (${rarePlaceholders}) AND card_id != ?`,
+            `SELECT ct.card_id, ct.tag
+             FROM card_tags ct
+             INNER JOIN cards c ON c.id = ct.card_id AND c.archived = 0
+             WHERE ct.tag IN (${rarePlaceholders}) AND ct.card_id != ?
+             LIMIT 3000`,
           )
           .all(...rareTags, sourceId) as Array<{ card_id: string; tag: string }>;
         const perCandidate = new Map<string, { score: number; count: number }>();
@@ -1011,23 +1192,12 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
           perCandidate.set(row.card_id, entry);
         }
         for (const [candidateId, entry] of perCandidate) {
-          addScore(candidateId, Math.round(entry.score * 100) / 100, `shared_tags:${entry.count}`);
+          addScore(
+            candidateId,
+            Math.min(3.2, Math.round(entry.score * 100) / 100),
+            `shared_tags:${entry.count}`,
+          );
         }
-      }
-    }
-
-    if (outRows.length <= 100) {
-      const coRows = db
-        .prepare(
-          `SELECT b.source_card_id AS id, COUNT(*) AS shared
-           FROM card_links a
-           JOIN card_links b ON a.target_card_id = b.target_card_id
-           WHERE a.source_card_id = ? AND a.target_card_id IS NOT NULL AND b.source_card_id != ?
-           GROUP BY b.source_card_id`,
-        )
-        .all(sourceId, sourceId) as Array<{ id: string; shared: number }>;
-      for (const row of coRows) {
-        addScore(row.id, Math.min(3, row.shared) * 1.0, `co_citation:${row.shared}`);
       }
     }
 
@@ -1270,8 +1440,18 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
         syncedCards.push({ card, cardId });
       }
 
+      if (options.archiveMissing !== false) {
+        for (const row of existingRows) {
+          if (row.archived === 0 && !matchedIds.has(row.id)) {
+            archiveRow.run(startedAt, row.id);
+            archived += 1;
+          }
+        }
+      }
+
       // Rebuild the relation layer from the complete scan. Targets are resolved
-      // against active paths so renames do not leave dangling edges behind.
+      // against active paths (after archiving missing cards) so renames/removals
+      // do not leave dangling edges behind, while manual links are preserved.
       clearLinks.run();
       clearTags.run();
       const activePathToId = new Map<string, string>();
@@ -1290,15 +1470,6 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
         }
       }
       rebuildFts();
-
-      if (options.archiveMissing !== false) {
-        for (const row of existingRows) {
-          if (row.archived === 0 && !matchedIds.has(row.id)) {
-            archiveRow.run(startedAt, row.id);
-            archived += 1;
-          }
-        }
-      }
 
       if ((dimensionsAdded > 0 || initialized) && options.defaultView && dimensions.length >= 2) {
         const pair = ensureDistinctPair(dimensions, options.defaultView.dimX, options.defaultView.dimY);
@@ -1341,9 +1512,9 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
   if (countRow.n === 0 && options.seed !== false) {
     saveState(createDefaultState());
   }
-  const activeCountRow = db.prepare('SELECT COUNT(*) AS n FROM cards WHERE archived = 0').get() as { n: number };
+  const totalCountRow = db.prepare('SELECT COUNT(*) AS n FROM cards').get() as { n: number };
   const ftsCountRow = db.prepare('SELECT COUNT(*) AS n FROM card_fts').get() as { n: number };
-  if (activeCountRow.n > 0 && ftsCountRow.n === 0) {
+  if (totalCountRow.n !== ftsCountRow.n) {
     db.exec('BEGIN IMMEDIATE');
     try {
       rebuildFts();

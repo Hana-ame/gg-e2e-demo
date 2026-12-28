@@ -1,7 +1,7 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
-import { pairToSphere, sphericalDistance } from '../src/model.ts';
+import { pairToSphere, sphericalDistance, valueSpaceDistance, type RecallMetric } from '../src/model.ts';
 import { openCanvasDb, type CanvasDb, type CardPatch, type StoredCard } from './db.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -63,6 +63,12 @@ function formatCard(card: StoredCard): JsonObject {
   };
 }
 
+function parseRecallMetric(raw: unknown): RecallMetric {
+  const value = asString(raw)?.trim().toLowerCase();
+  if (value === 'sphere') return 'sphere';
+  return 'value';
+}
+
 function rankNearPair(
   db: CanvasDb,
   dimX: string,
@@ -70,6 +76,7 @@ function rankNearPair(
   a: number,
   b: number,
   topK: number,
+  metric: RecallMetric = 'value',
 ): JsonObject[] {
   const state = db.getState();
   const dimIds = new Set(state.dimensions.map((dim) => dim.id));
@@ -80,17 +87,25 @@ function rankNearPair(
   const scored = state.texts.map((text) => {
     const valueX = Number.isFinite(text.values[dimX]) ? text.values[dimX] : 0;
     const valueY = Number.isFinite(text.values[dimY]) ? text.values[dimY] : 0;
-    const distance = sphericalDistance(pairToSphere(valueX, valueY), target);
-    return { text, distance };
+    const sphereDist = sphericalDistance(pairToSphere(valueX, valueY), target);
+    const valDist = valueSpaceDistance(valueX, valueY, a, b);
+    const distance = metric === 'sphere' ? sphereDist : valDist;
+    return { text, distance, sphereDist, valDist };
   });
-  scored.sort((left, right) => left.distance - right.distance || left.text.title.localeCompare(right.text.title));
+  scored.sort((left, right) => {
+    if (Math.abs(left.distance - right.distance) > 1e-9) return left.distance - right.distance;
+    return left.text.title.localeCompare(right.text.title);
+  });
   const safeTopK = Math.min(50, Math.max(1, Math.trunc(topK || 10)));
-  return scored.slice(0, safeTopK).map(({ text, distance }) => ({
+  return scored.slice(0, safeTopK).map(({ text, distance, sphereDist, valDist }) => ({
     id: text.id,
     title: text.title,
     path: text.path,
     summary: text.summary,
-    distance_rad: round4(distance),
+    metric,
+    distance: round4(distance),
+    value_distance: round4(valDist),
+    distance_rad: round4(sphereDist),
     values: text.values,
   }));
 }
@@ -103,12 +118,17 @@ const TOOLS = [
   },
   {
     name: 'recall_by_anchor',
-    description: 'Recall the nearest knowledge cards from a named anchor using spherical great-circle distance. Long bodies stay on disk; use the returned path to read them.',
+    description: 'Recall the nearest knowledge cards from a named anchor. Defaults to monotonic value/rank distance (metric="value") so opposite extremes (+large vs -large) are not collapsed together; pass metric="sphere" for Riemann-sphere great-circle distance. Long bodies stay on disk; use the returned path to read them.',
     inputSchema: {
       type: 'object',
       properties: {
         anchor: { type: 'string', description: 'Anchor name or id' },
         top_k: { type: 'number', description: 'Number of cards to return (1-50, default 10)' },
+        metric: {
+          type: 'string',
+          enum: ['value', 'sphere'],
+          description: 'Distance metric: "value" (default, monotonic rank space) or "sphere" (Riemann great-circle angle)',
+        },
       },
       required: ['anchor'],
       additionalProperties: false,
@@ -116,7 +136,7 @@ const TOOLS = [
   },
   {
     name: 'recall_at',
-    description: 'Recall the nearest knowledge cards from any two dimensions and a coordinate pair (a, b) on the Riemann sphere.',
+    description: 'Recall the nearest knowledge cards from any two dimensions and a coordinate pair (a, b). Defaults to monotonic value/rank distance (metric="value") to prevent ±large extremes from colliding at the south pole; pass metric="sphere" for Riemann-sphere distance.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -125,6 +145,11 @@ const TOOLS = [
         a: { type: 'number' },
         b: { type: 'number' },
         top_k: { type: 'number', description: '1-50, default 10' },
+        metric: {
+          type: 'string',
+          enum: ['value', 'sphere'],
+          description: 'Distance metric: "value" (default, monotonic rank space) or "sphere" (Riemann great-circle angle)',
+        },
       },
       required: ['dimX', 'dimY', 'a', 'b'],
       additionalProperties: false,
@@ -309,6 +334,7 @@ function callTool(db: CanvasDb, name: string, rawArgs: unknown): JsonObject {
           `Anchor not found: ${anchorKey}. Available: ${state.agents.map((item) => item.name).join(', ') || '(none)'}`,
         );
       }
+      const metric = parseRecallMetric(args.metric);
       return {
         anchor: {
           id: anchor.id,
@@ -318,6 +344,7 @@ function callTool(db: CanvasDb, name: string, rawArgs: unknown): JsonObject {
           a: anchor.a,
           b: anchor.b,
         },
+        metric,
         items: rankNearPair(
           db,
           anchor.dimX,
@@ -325,6 +352,7 @@ function callTool(db: CanvasDb, name: string, rawArgs: unknown): JsonObject {
           anchor.a,
           anchor.b,
           asNumber(args.top_k) ?? 10,
+          metric,
         ),
       };
     }
@@ -335,7 +363,15 @@ function callTool(db: CanvasDb, name: string, rawArgs: unknown): JsonObject {
       const b = asNumber(args.b);
       if (!dimX || !dimY) throw toolError('dimX and dimY are required');
       if (a === undefined || b === undefined) throw toolError('a and b must be finite numbers');
-      return { dimX, dimY, a, b, items: rankNearPair(db, dimX, dimY, a, b, asNumber(args.top_k) ?? 10) };
+      const metric = parseRecallMetric(args.metric);
+      return {
+        dimX,
+        dimY,
+        a,
+        b,
+        metric,
+        items: rankNearPair(db, dimX, dimY, a, b, asNumber(args.top_k) ?? 10, metric),
+      };
     }
     case 'search_cards': {
       const query = asString(args.query) ?? '';

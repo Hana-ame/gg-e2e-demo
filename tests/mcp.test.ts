@@ -188,6 +188,59 @@ test('MCP stdio server lists anchors, searches and modifies cards, positions and
       arguments: { path: 'notes/mcp-test.md' },
     });
     assert.equal((missing.result as JsonRecord).isError, true);
+
+    // Verify recall_at default metric='value' separates +large vs -large extremes,
+    // while explicit metric='sphere' preserves Riemann-sphere south-pole ordering.
+    await request('tools/call', {
+      name: 'create_card',
+      arguments: {
+        title: '正极值卡',
+        path: 'notes/ext-pos.md',
+        values: { 'dim-semantic': 190, 'dim-time': 0 },
+      },
+    });
+    await request('tools/call', {
+      name: 'create_card',
+      arguments: {
+        title: '负极值卡',
+        path: 'notes/ext-neg.md',
+        values: { 'dim-semantic': -200, 'dim-time': 0 },
+      },
+    });
+    await request('tools/call', {
+      name: 'create_card',
+      arguments: {
+        title: '同侧近邻卡',
+        path: 'notes/ext-mid.md',
+        values: { 'dim-semantic': 15, 'dim-time': 0 },
+      },
+    });
+
+    const recallValue = parseToolPayload(
+      await request('tools/call', {
+        name: 'recall_at',
+        arguments: { dimX: 'dim-semantic', dimY: 'dim-time', a: 210, b: 0, top_k: 5 },
+      }),
+    );
+    assert.equal(recallValue.metric, 'value');
+    const valPaths = (recallValue.items as Array<JsonRecord>).map((item) => item.path as string);
+    assert.equal(valPaths[0], 'notes/ext-pos.md');
+    assert.ok(valPaths.indexOf('notes/ext-mid.md') >= 0);
+    assert.ok(
+      valPaths.indexOf('notes/ext-neg.md') === -1 ||
+        valPaths.indexOf('notes/ext-mid.md') < valPaths.indexOf('notes/ext-neg.md'),
+    );
+
+    const recallSphere = parseToolPayload(
+      await request('tools/call', {
+        name: 'recall_at',
+        arguments: { dimX: 'dim-semantic', dimY: 'dim-time', a: 210, b: 0, top_k: 5, metric: 'sphere' },
+      }),
+    );
+    assert.equal(recallSphere.metric, 'sphere');
+    const sphPaths = (recallSphere.items as Array<JsonRecord>).map((item) => item.path as string);
+    assert.equal(sphPaths[0], 'notes/ext-pos.md');
+    assert.ok(sphPaths.indexOf('notes/ext-neg.md') < sphPaths.indexOf('notes/ext-mid.md'));
   } finally {
     child.stdin.end();
     child.kill();

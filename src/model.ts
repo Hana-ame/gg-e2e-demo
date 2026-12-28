@@ -19,6 +19,10 @@ export type TextItem = {
   createdAt: number;
   updatedAt: number;
   values: Record<string, number>;
+  /** Read-only relation metadata populated by the server from card_links / card_tags. */
+  inLinks?: number;
+  outLinks?: number;
+  primaryTag?: string;
 };
 
 /**
@@ -898,29 +902,221 @@ export function clusterScreenPoints(
   return clusters;
 }
 
+export const VISUAL_INDEX_COLOR = '#e2c997';
+export const VISUAL_OTHER_COLOR = '#8f9da4';
+export const VISUAL_GROUP_COLORS = [
+  '#7fb5a3',
+  '#88a8c8',
+  '#b89ec7',
+  '#c99c8e',
+  '#a9ba89',
+  '#7db3b8',
+];
+
+export type VisualCategory = {
+  key: string;
+  label: string;
+  color: string;
+  count: number;
+  kind: 'index' | 'group' | 'other';
+};
+
+export type VisualEncoding = {
+  mode: 'dir' | 'tag' | 'kind';
+  categories: VisualCategory[];
+  /** Index into `categories` for each text in `texts`. */
+  colorIdx: Uint8Array;
+  /** Smooth size multiplier based on `inLinks` (and index skeleton floor). */
+  sizeMul: Float32Array;
+};
+
+/**
+ * Smooth, bounded size multiplier from incoming link count (`inLinks`).
+ * 0 -> 1.0, 3 -> ~1.53, 10 -> ~1.91, 50+ -> 2.5 (capped).
+ */
+export function cardSizeMultiplier(inLinks?: number, isIndex = false): number {
+  const safe = typeof inLinks === 'number' && Number.isFinite(inLinks) && inLinks > 0 ? inLinks : 0;
+  const base = 1 + Math.min(1.5, Math.log1p(safe) * 0.38);
+  return isIndex ? Math.max(base, 1.15) : base;
+}
+
+function extractDirGroup(cardPath: string): string {
+  const normalized = cardPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length <= 1) return '';
+  if (parts[0] === 'notes') {
+    return parts.length >= 3 ? parts[1] : '';
+  }
+  if (parts[0] === 'indexes') return '';
+  return parts[0];
+}
+
+/**
+ * Builds deterministic, semantically meaningful color categories and inLinks-based
+ * size multipliers for up to tens of thousands of cards in O(n).
+ * Priority: `indexes/` gets dedicated warm gold; `notes/` groups by top subdirectories
+ * when structured, else by top `primaryTag` buckets, else single notes category.
+ */
+export function buildVisualEncoding(texts: TextItem[]): VisualEncoding {
+  const n = texts.length;
+  const colorIdx = new Uint8Array(n);
+  const sizeMul = new Float32Array(n);
+  const isIndexFlags = new Uint8Array(n);
+
+  const dirCounts = new Map<string, number>();
+  const tagCounts = new Map<string, number>();
+  let indexCount = 0;
+  let noteCount = 0;
+  let notesWithDir = 0;
+  let notesWithTag = 0;
+
+  for (let i = 0; i < n; i += 1) {
+    const text = texts[i];
+    const isIdx = text.path.startsWith('indexes/');
+    isIndexFlags[i] = isIdx ? 1 : 0;
+    sizeMul[i] = cardSizeMultiplier(text.inLinks, isIdx);
+    if (isIdx) {
+      indexCount += 1;
+      continue;
+    }
+    noteCount += 1;
+    const dir = extractDirGroup(text.path);
+    if (dir) {
+      notesWithDir += 1;
+      dirCounts.set(dir, (dirCounts.get(dir) ?? 0) + 1);
+    }
+    const tag = text.primaryTag?.trim();
+    if (tag) {
+      notesWithTag += 1;
+      tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
+    }
+  }
+
+  let mode: VisualEncoding['mode'] = 'kind';
+  let topGroups: string[] = [];
+
+  if (dirCounts.size >= 2 && notesWithDir >= Math.max(2, noteCount * 0.15)) {
+    mode = 'dir';
+    topGroups = [...dirCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, VISUAL_GROUP_COLORS.length)
+      .map(([key]) => key);
+  } else if (tagCounts.size >= 1 && notesWithTag >= Math.max(1, noteCount * 0.05)) {
+    mode = 'tag';
+    topGroups = [...tagCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, VISUAL_GROUP_COLORS.length)
+      .map(([key]) => key);
+  }
+
+  const categories: VisualCategory[] = [];
+  let indexCatIdx = -1;
+  if (indexCount > 0) {
+    indexCatIdx = categories.length;
+    categories.push({
+      key: '__index__',
+      label: '索引 (indexes)',
+      color: VISUAL_INDEX_COLOR,
+      count: 0,
+      kind: 'index',
+    });
+  }
+
+  const groupToCatIdx = new Map<string, number>();
+  for (let g = 0; g < topGroups.length; g += 1) {
+    const key = topGroups[g];
+    groupToCatIdx.set(key, categories.length);
+    categories.push({
+      key,
+      label: mode === 'tag' ? `#${key}` : key,
+      color: VISUAL_GROUP_COLORS[g % VISUAL_GROUP_COLORS.length],
+      count: 0,
+      kind: 'group',
+    });
+  }
+
+  const otherCatIdx = categories.length;
+  categories.push({
+    key: '__other__',
+    label: topGroups.length > 0 ? '其他笔记' : '笔记 (notes)',
+    color: VISUAL_OTHER_COLOR,
+    count: 0,
+    kind: 'other',
+  });
+
+  for (let i = 0; i < n; i += 1) {
+    if (isIndexFlags[i] === 1 && indexCatIdx >= 0) {
+      colorIdx[i] = indexCatIdx;
+      categories[indexCatIdx].count += 1;
+      continue;
+    }
+    const text = texts[i];
+    const key = mode === 'dir' ? extractDirGroup(text.path) : mode === 'tag' ? (text.primaryTag?.trim() ?? '') : '';
+    const mapped = key ? groupToCatIdx.get(key) : undefined;
+    const cat = mapped !== undefined ? mapped : otherCatIdx;
+    colorIdx[i] = cat;
+    categories[cat].count += 1;
+  }
+
+  // Filter out empty trailing "other" category only if zero notes fell into it (keep indices valid)
+  if (categories[otherCatIdx].count === 0 && categories.length > 1) {
+    categories.pop();
+  }
+
+  return { mode, categories, colorIdx, sizeMul };
+}
+
+export type RecallMetric = 'value' | 'sphere';
+
+/**
+ * Monotonic rank/value-space distance between two (a, b) coordinate pairs.
+ * Uses `u(v) = (2/π) * atan(v) ∈ (-1, 1)` (the exact inverse of the scanner's
+ * `tan((u - 0.5) * π)` percentile mapping), so opposite extremes (+large vs -large)
+ * sit at opposite ends (-1 vs +1, distance ≈ 2) instead of collapsing together at
+ * the Riemann sphere's south pole.
+ */
+export function valueSpaceDistance(a1: number, b1: number, a2: number, b2: number): number {
+  const invHalfPi = 2 / Math.PI;
+  const u1 = invHalfPi * Math.atan(Number.isFinite(a1) ? a1 : 0);
+  const v1 = invHalfPi * Math.atan(Number.isFinite(b1) ? b1 : 0);
+  const u2 = invHalfPi * Math.atan(Number.isFinite(a2) ? a2 : 0);
+  const v2 = invHalfPi * Math.atan(Number.isFinite(b2) ? b2 : 0);
+  return Math.hypot(u1 - u2, v1 - v2);
+}
+
 export type AnchorRecallRow = {
   text: TextItem;
   a: number;
   b: number;
   atInfinity: boolean;
   sphere: Vec3;
-  /** Great-circle angular distance in radians (0..π) on the Riemann sphere. */
+  /** Active distance used for sorting (radians for 'sphere', 0..2√2 for 'value'). */
   distance: number;
+  /** Great-circle angular distance in radians (0..π) on the Riemann sphere. */
+  sphereDistance: number;
+  /** Monotonic value/rank-space distance (0..2√2), separating ±large extremes. */
+  valueDistance: number;
 };
 
 /**
- * Anchor recall is ordered by great-circle distance on the Riemann sphere
- * between each text's mapped pair and the agent's anchor position.
+ * Anchor recall ordered either by spherical great-circle distance ('sphere') or
+ * monotonic value/rank-space distance ('value') so opposite extremes don't collide.
  */
-export function computeAnchorRecall(state: CanvasState, agent: AgentAnchor): AnchorRecallRow[] {
+export function computeAnchorRecall(
+  state: CanvasState,
+  agent: AgentAnchor,
+  metric: RecallMetric = 'sphere',
+): AnchorRecallRow[] {
   const anchorSphere = pairToSphere(agent.a, agent.b);
   const rows: AnchorRecallRow[] = state.texts.map((text) => {
     const a = getValue(text, state.view.dimX);
     const b = getValue(text, state.view.dimY);
     const sphere = pairToSphere(a, b);
     const atInfinity = Math.hypot(a, b) < 1e-12;
-    const distance = sphericalDistance(sphere, anchorSphere);
-    return { text, a, b, atInfinity, sphere, distance };
+    const sphereDistance = sphericalDistance(sphere, anchorSphere);
+    const valueDistance = valueSpaceDistance(a, b, agent.a, agent.b);
+    const distance = metric === 'value' ? valueDistance : sphereDistance;
+    return { text, a, b, atInfinity, sphere, distance, sphereDistance, valueDistance };
   });
 
   rows.sort((left, right) => {
@@ -985,6 +1181,9 @@ export function normalizeState(raw: unknown): CanvasState {
       createdAt,
       updatedAt,
       values,
+      ...(typeof item.inLinks === 'number' && Number.isFinite(item.inLinks) ? { inLinks: item.inLinks } : {}),
+      ...(typeof item.outLinks === 'number' && Number.isFinite(item.outLinks) ? { outLinks: item.outLinks } : {}),
+      ...(typeof item.primaryTag === 'string' && item.primaryTag.trim() ? { primaryTag: item.primaryTag.trim() } : {}),
     });
   }
 

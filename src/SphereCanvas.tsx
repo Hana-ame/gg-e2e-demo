@@ -6,6 +6,7 @@ import {
 } from 'react';
 import {
   BACK_POLE_CLIP_Z,
+  buildVisualEncoding,
   cameraLookingAt,
   clampZoom,
   createInitialCamera,
@@ -65,22 +66,7 @@ const WHEEL_SETTLE_MS = 140;
 const HOVER_THROTTLE_MS = 48;
 const MAX_DPR = 1.5;
 
-const PIXEL_RGB: ReadonlyArray<[number, number, number]> = [
-  [196, 208, 202],
-  [203, 191, 166],
-  [185, 180, 200],
-  [183, 196, 181],
-  [200, 177, 177],
-  [170, 188, 196],
-  [192, 198, 173],
-  [192, 176, 192],
-  [182, 192, 205],
-  [196, 190, 186],
-];
-const INDEX_RGB: [number, number, number] = [226, 201, 151];
 
-const PIXEL_COLORS = PIXEL_RGB.map(([r, g, b]) => `rgb(${r}, ${g}, ${b})`);
-const INDEX_CARD_COLOR = `rgb(${INDEX_RGB[0]}, ${INDEX_RGB[1]}, ${INDEX_RGB[2]})`;
 
 /**
  * Mosaic tile size in CSS pixels as a smooth sub-linear function of zoom.
@@ -191,13 +177,7 @@ const RING_TICK_POINTS = [
   { label: 'm=2', p: pairToSphere(2, 0) },
 ];
 
-function colorIndexForId(id: string): number {
-  let hash = 0;
-  for (let i = 0; i < id.length; i += 1) {
-    hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
-  }
-  return hash % PIXEL_RGB.length;
-}
+
 
 /* ---------- Reusable Flat Buffers (Zero Per-Frame Allocations) ---------- */
 
@@ -210,10 +190,10 @@ type FieldBuffers = {
   sz: Float32Array;
   atInf: Uint8Array;
   colorIdx: Uint8Array;
-  isIndex: Uint8Array;
-  /** Static per-color buckets (indices never change between frames, only their projection does). */
-  buckets: Int32Array[];
-  indexBucket: Int32Array;
+  sizeMul: Float32Array;
+  palette: string[];
+  /** Static per-category buckets (notes first, index category drawn last on top). */
+  buckets: { color: string; indices: Int32Array }[];
   infinityIndices: Int32Array;
   /** Reused projection output buffers (always full 27k on every frame). */
   screenX: Float32Array;
@@ -230,12 +210,12 @@ function buildFieldBuffers(texts: TextItem[], dimXId: string, dimYId: string): F
   const sy = new Float32Array(n);
   const sz = new Float32Array(n);
   const atInf = new Uint8Array(n);
-  const colorIdx = new Uint8Array(n);
-  const isIndex = new Uint8Array(n);
   const idToIndex = new Map<string, number>();
-  const bucketLists: number[][] = PIXEL_RGB.map(() => []);
-  const indexList: number[] = [];
 
+  const encoding = buildVisualEncoding(texts);
+  const { colorIdx, sizeMul, categories } = encoding;
+  const palette = categories.map((cat) => cat.color);
+  const bucketLists: number[][] = categories.map(() => []);
   const infList: number[] = [];
 
   for (let i = 0; i < n; i += 1) {
@@ -245,15 +225,8 @@ function buildFieldBuffers(texts: TextItem[], dimXId: string, dimYId: string): F
     const b = getValue(text, dimYId);
     as[i] = a;
     bs[i] = b;
-    const color = colorIndexForId(text.id);
-    colorIdx[i] = color;
-    const indexCard = text.path.startsWith('indexes/');
-    if (indexCard) {
-      isIndex[i] = 1;
-      indexList.push(i);
-    } else {
-      bucketLists[color].push(i);
-    }
+    const catIdx = colorIdx[i] < bucketLists.length ? colorIdx[i] : 0;
+    if (bucketLists[catIdx]) bucketLists[catIdx].push(i);
     const r2 = a * a + b * b;
     if (r2 < 1e-24) {
       sx[i] = 0;
@@ -270,6 +243,16 @@ function buildFieldBuffers(texts: TextItem[], dimXId: string, dimYId: string): F
     }
   }
 
+  // Draw non-index categories first, then index skeleton on top so indexes stay legible.
+  const orderedBuckets: { color: string; indices: Int32Array }[] = [];
+  let indexBucketEntry: { color: string; indices: Int32Array } | null = null;
+  for (let c = 0; c < categories.length; c += 1) {
+    const entry = { color: categories[c].color, indices: Int32Array.from(bucketLists[c]) };
+    if (categories[c].kind === 'index') indexBucketEntry = entry;
+    else orderedBuckets.push(entry);
+  }
+  if (indexBucketEntry) orderedBuckets.push(indexBucketEntry);
+
   return {
     count: n,
     as,
@@ -279,9 +262,9 @@ function buildFieldBuffers(texts: TextItem[], dimXId: string, dimYId: string): F
     sz,
     atInf,
     colorIdx,
-    isIndex,
-    buckets: bucketLists.map((list) => Int32Array.from(list)),
-    indexBucket: Int32Array.from(indexList),
+    sizeMul,
+    palette,
+    buckets: orderedBuckets,
     infinityIndices: Int32Array.from(infList),
     screenX: new Float32Array(n),
     screenY: new Float32Array(n),
@@ -607,38 +590,25 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
     // re-binned into a screen grid, so dragging moves every tile rigidly with zero relative jitter.
     const tilePx = computeMosaicTilePx(camera.zoom);
     projectAllInPlace(buf, camera, metrics);
-    const { screenX, screenY, visFlags } = buf;
-    const half = tilePx / 2;
+    const { screenX, screenY, visFlags, sizeMul } = buf;
 
     ctx.save();
     ctx.globalAlpha = 0.88;
     for (let c = 0; c < buf.buckets.length; c += 1) {
-      const bucket = buf.buckets[c];
-      if (bucket.length === 0) continue;
+      const { color, indices } = buf.buckets[c];
+      if (indices.length === 0) continue;
       let hasVisible = false;
       ctx.beginPath();
-      for (let k = 0; k < bucket.length; k += 1) {
-        const i = bucket[k];
+      for (let k = 0; k < indices.length; k += 1) {
+        const i = indices[k];
         if (visFlags[i] === 0) continue;
-        ctx.rect(screenX[i] - half, screenY[i] - half, tilePx, tilePx);
+        const size = tilePx * sizeMul[i];
+        const half = size * 0.5;
+        ctx.rect(screenX[i] - half, screenY[i] - half, size, size);
         hasVisible = true;
       }
       if (hasVisible) {
-        ctx.fillStyle = PIXEL_COLORS[c];
-        ctx.fill();
-      }
-    }
-    if (buf.indexBucket.length > 0) {
-      let hasVisible = false;
-      ctx.beginPath();
-      for (let k = 0; k < buf.indexBucket.length; k += 1) {
-        const i = buf.indexBucket[k];
-        if (visFlags[i] === 0) continue;
-        ctx.rect(screenX[i] - half, screenY[i] - half, tilePx, tilePx);
-        hasVisible = true;
-      }
-      if (hasVisible) {
-        ctx.fillStyle = INDEX_CARD_COLOR;
+        ctx.fillStyle = color;
         ctx.fill();
       }
     }
@@ -675,7 +645,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
       const text = texts[idx];
       if (!text) return;
       const title = truncateText(text.title || '未命名卡片', 20);
-      const meta = `${dimX.name} ${formatValue(buf.as[idx])} · ${dimY.name} ${formatValue(buf.bs[idx])}`;
+      const inLinkBadge = text.inLinks && text.inLinks > 0 ? ` · 入链 ${text.inLinks}` : '';
+      const meta = `${dimX.name} ${formatValue(buf.as[idx])} · ${dimY.name} ${formatValue(buf.bs[idx])}${inLinkBadge}`;
       ctx.font = emphasized
         ? '600 13.5px ui-sans-serif, -apple-system, "Microsoft YaHei", sans-serif'
         : '500 12.5px ui-sans-serif, -apple-system, "Microsoft YaHei", sans-serif';
@@ -726,7 +697,7 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
       const ringRadius = Math.max(isSelected ? 7.5 : 6, tilePx * 0.52);
       ctx.beginPath();
       ctx.arc(proj.x, proj.y, ringRadius, 0, Math.PI * 2);
-      ctx.fillStyle = buf.isIndex[idx] === 1 ? INDEX_CARD_COLOR : PIXEL_COLORS[buf.colorIdx[idx]];
+      ctx.fillStyle = buf.palette[buf.colorIdx[idx]] ?? '#8f9da4';
       ctx.fill();
       ctx.lineWidth = isSelected ? 2.4 : 1.8;
       ctx.strokeStyle = isSelected ? '#eef6f2' : 'rgba(226, 235, 231, 0.82)';

@@ -4,7 +4,10 @@ import {
   addDimensionToState,
   cameraLookingAt,
   clusterScreenPoints,
+  buildVisualEncoding,
+  cardSizeMultiplier,
   computeAnchorRecall,
+  valueSpaceDistance,
   createDefaultState,
   createInitialCamera,
   dimensionColorAt,
@@ -355,4 +358,84 @@ test('axes are unlimited: new dimensions backfill 0 on every text and colors ext
     color: '#fff',
   });
   assert.equal(duplicate, state);
+});
+test('valueSpaceDistance and value-mode anchor recall separate opposite ±large extremes', () => {
+  const state = createDefaultState();
+  state.texts = [
+    {
+      id: 'pos-extreme',
+      title: '正极值文档',
+      path: 'notes/pos.md',
+      summary: '',
+      sourceHash: '',
+      createdAt: 1,
+      updatedAt: 1,
+      values: { 'dim-semantic': 180, 'dim-time': 0 },
+    },
+    {
+      id: 'neg-extreme',
+      title: '负极值文档',
+      path: 'notes/neg.md',
+      summary: '',
+      sourceHash: '',
+      createdAt: 2,
+      updatedAt: 2,
+      values: { 'dim-semantic': -200, 'dim-time': 0 },
+    },
+    {
+      id: 'pos-mid',
+      title: '同侧中等文档',
+      path: 'notes/mid.md',
+      summary: '',
+      sourceHash: '',
+      createdAt: 3,
+      updatedAt: 3,
+      values: { 'dim-semantic': 10, 'dim-time': 0 },
+    },
+  ];
+  const anchor = {
+    id: 'a1',
+    name: '正极值锚点',
+    a: 200,
+    b: 0,
+    dimX: 'dim-semantic',
+    dimY: 'dim-time',
+  };
+
+  assert.ok(valueSpaceDistance(200, 0, -200, 0) > 1.9);
+  assert.ok(valueSpaceDistance(200, 0, 180, 0) < 0.01);
+
+  const byValue = computeAnchorRecall(state, anchor, 'value');
+  assert.deepEqual(
+    byValue.map((r) => r.text.id),
+    ['pos-extreme', 'pos-mid', 'neg-extreme'],
+  );
+
+  const bySphere = computeAnchorRecall(state, anchor, 'sphere');
+  assert.equal(bySphere[0].text.id, 'pos-extreme');
+  assert.equal(bySphere[1].text.id, 'neg-extreme');
+});
+
+test('buildVisualEncoding groups indexes, subdirectories or primaryTag and scales size by inLinks', () => {
+  const flatTexts = [
+    { id: '1', title: 'Idx', path: 'indexes/top.md', summary: '', sourceHash: '', createdAt: 1, updatedAt: 1, values: {}, inLinks: 20 },
+    { id: '2', title: 'N1', path: 'notes/a.md', summary: '', sourceHash: '', createdAt: 1, updatedAt: 1, values: {}, inLinks: 0, primaryTag: 'uvm' },
+    { id: '3', title: 'N2', path: 'notes/b.md', summary: '', sourceHash: '', createdAt: 1, updatedAt: 1, values: {}, inLinks: 8, primaryTag: 'uvm' },
+    { id: '4', title: 'N3', path: 'notes/c.md', summary: '', sourceHash: '', createdAt: 1, updatedAt: 1, values: {}, inLinks: 2, primaryTag: 'linux' },
+  ];
+  const encTag = buildVisualEncoding(flatTexts);
+  assert.equal(encTag.mode, 'tag');
+  assert.equal(encTag.categories[0].kind, 'index');
+  assert.equal(encTag.colorIdx[1], encTag.colorIdx[2]);
+  assert.notEqual(encTag.colorIdx[1], encTag.colorIdx[3]);
+  assert.ok(encTag.sizeMul[2] > encTag.sizeMul[1]);
+  assert.ok(cardSizeMultiplier(50) > cardSizeMultiplier(5) && cardSizeMultiplier(50) <= 2.5);
+
+  const nestedTexts = [
+    { id: '1', title: 'A', path: 'notes/hw/a.md', summary: '', sourceHash: '', createdAt: 1, updatedAt: 1, values: {} },
+    { id: '2', title: 'B', path: 'notes/sw/b.md', summary: '', sourceHash: '', createdAt: 1, updatedAt: 1, values: {} },
+  ];
+  const encDir = buildVisualEncoding(nestedTexts);
+  assert.equal(encDir.mode, 'dir');
+  assert.notEqual(encDir.colorIdx[0], encDir.colorIdx[1]);
 });

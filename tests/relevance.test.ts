@@ -195,3 +195,180 @@ tags: [index]
     rmSync(root, { recursive: true, force: true });
   }
 });
+test('P0 fixes: hub damping prevents 2-hop hubs from outranking 1-hop, FTS handles archive & mixed short terms, getState exposes inLinks/primaryTag', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'trc-p1-rel-'));
+  try {
+    const db = openCanvasDb(join(dir, 'canvas.sqlite'), { seed: false });
+    db.applySync(
+      [
+        {
+          title: '源论文 UVM 总线协议验证',
+          path: 'notes/source-paper.md',
+          summary: '研究芯片 UVM 验证与总线协议状态机。',
+          sourceHash: 'h-src',
+          updatedAt: 1000,
+          values: {},
+          tags: ['uvm', 'bus'],
+          links: [
+            { target: 'notes/direct-peer.md', kind: 'wikilink' },
+            { target: 'indexes/hub-a.md', kind: 'wikilink' },
+            { target: 'indexes/hub-b.md', kind: 'wikilink' },
+            { target: 'indexes/hub-c.md', kind: 'wikilink' },
+          ],
+        },
+        {
+          title: '直接关联卡片',
+          path: 'notes/direct-peer.md',
+          summary: '直接被源论文引用。',
+          sourceHash: 'h-dir',
+          updatedAt: 1000,
+          values: {},
+          tags: ['uvm'],
+          links: [],
+        },
+        {
+          title: '索引枢纽 A',
+          path: 'indexes/hub-a.md',
+          summary: '索引 A',
+          sourceHash: 'h-ha',
+          updatedAt: 1000,
+          values: {},
+          tags: [],
+          links: [{ target: 'notes/hub-noise.md', kind: 'wikilink' }],
+        },
+        {
+          title: '索引枢纽 B',
+          path: 'indexes/hub-b.md',
+          summary: '索引 B',
+          sourceHash: 'h-hb',
+          updatedAt: 1000,
+          values: {},
+          tags: [],
+          links: [{ target: 'notes/hub-noise.md', kind: 'wikilink' }],
+        },
+        {
+          title: '索引枢纽 C',
+          path: 'indexes/hub-c.md',
+          summary: '索引 C',
+          sourceHash: 'h-hc',
+          updatedAt: 1000,
+          values: {},
+          tags: [],
+          links: [{ target: 'notes/hub-noise.md', kind: 'wikilink' }],
+        },
+        {
+          title: '通过三个枢纽间接相连的噪声卡',
+          path: 'notes/hub-noise.md',
+          summary: '与源论文没有直接链接，仅通过三个索引间接连接并共引。',
+          sourceHash: 'h-noise',
+          updatedAt: 1000,
+          values: {},
+          tags: [],
+          links: [
+            { target: 'indexes/hub-a.md', kind: 'wikilink' },
+            { target: 'indexes/hub-b.md', kind: 'wikilink' },
+            { target: 'indexes/hub-c.md', kind: 'wikilink' },
+          ],
+        },
+        {
+          title: '即将归档的量子算法笔记',
+          path: 'notes/to-archive.md',
+          summary: '量子纠错编码摘要。',
+          sourceHash: 'h-arch',
+          updatedAt: 1000,
+          values: {},
+          tags: ['quantum'],
+          links: [],
+        },
+      ],
+      {
+        autoDimensions: [{ id: 'auto-time', name: '自动·时间', color: '#9db3ac' }],
+        archiveMissing: true,
+      },
+    );
+
+    // 1. Direct 1-hop link must outrank indirect 3-hub noise, and co_citation is not double-counted as second_hop_backlink
+    const related = db.getRelatedCards('notes/source-paper.md', { limit: 10 });
+    assert.ok(related && related.length >= 2);
+    const directIdx = related.findIndex((r) => r.card.path === 'notes/direct-peer.md');
+    const noiseIdx = related.findIndex((r) => r.card.path === 'notes/hub-noise.md');
+    assert.ok(directIdx >= 0 && noiseIdx >= 0);
+    assert.ok(directIdx < noiseIdx, 'Direct 1-hop card should rank above indirect hub-noise card');
+    const noiseReasons = related[noiseIdx].reasons;
+    assert.ok(
+      !(noiseReasons.includes('second_hop_backlink') && noiseReasons.some((r) => r.startsWith('co_citation:'))),
+      'co_citation should not be double-counted as second_hop_backlink',
+    );
+
+    // 2. Multi-term query with 2-char Chinese word ("UVM 协议") should match non-adjacent terms
+    const mixedSearch = db.searchCards({ query: 'UVM 协议' });
+    assert.equal(mixedSearch.total, 1);
+    assert.equal(mixedSearch.items[0].path, 'notes/source-paper.md');
+
+    // 3. getState() exposes inLinks, outLinks and primaryTag
+    const state = db.getState();
+    const hubA = state.texts.find((t) => t.path === 'indexes/hub-a.md');
+    const srcCard = state.texts.find((t) => t.path === 'notes/source-paper.md');
+    assert.ok(hubA && (hubA.inLinks ?? 0) >= 2);
+    assert.ok(srcCard && (srcCard.outLinks ?? 0) === 4 && srcCard.primaryTag === 'uvm');
+
+    // 4. applySync archiving missing card keeps FTS consistent for both active and includeArchived queries
+    db.applySync(
+      [
+        {
+          title: '源论文 UVM 总线协议验证',
+          path: 'notes/source-paper.md',
+          summary: '研究芯片 UVM 验证与总线协议状态机。',
+          sourceHash: 'h-src',
+          updatedAt: 1000,
+          values: {},
+          tags: ['uvm', 'bus'],
+          links: [],
+        },
+      ],
+      {
+        autoDimensions: [{ id: 'auto-time', name: '自动·时间', color: '#9db3ac' }],
+        archiveMissing: true,
+      },
+    );
+    const activeOnly = db.searchCards({ query: '量子纠错编码' });
+    assert.equal(activeOnly.total, 0);
+    const withArchived = db.searchCards({ query: '量子纠错编码', includeArchived: true });
+    assert.equal(withArchived.total, 1);
+    assert.equal(withArchived.items[0].path, 'notes/to-archive.md');
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('primaryTag skips ubiquitous tags so visual grouping stays meaningful', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'trc-primary-tag-'));
+  try {
+    const db = openCanvasDb(join(dir, 'canvas.sqlite'), { seed: false });
+    const cards = Array.from({ length: 21 }, (_, i) => ({
+      title: `视频卡 ${i}`,
+      path: `notes/video-${i}.md`,
+      summary: '',
+      sourceHash: `h-video-${i}`,
+      updatedAt: 1000,
+      values: {},
+      tags: i < 10 ? ['video', 'semantic'] : ['video'],
+      links: [],
+    }));
+    db.applySync(cards, {
+      autoDimensions: [{ id: 'auto-time', name: '自动·时间', color: '#9db3ac' }],
+      archiveMissing: false,
+    });
+    const state = db.getState();
+    assert.equal(state.texts.length, 21);
+    // "video" appears on every card (21 > max(20, 8% of 21)) and must be ignored.
+    assert.equal(state.texts.find((t) => t.path === 'notes/video-0.md')?.primaryTag, 'semantic');
+    assert.equal(state.texts.find((t) => t.path === 'notes/video-15.md')?.primaryTag, undefined);
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

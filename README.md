@@ -66,9 +66,10 @@ MCP 客户端配置命令示例（把绝对路径换成本机仓库路径）：
 工具：
 
 - `list_anchors`：列出全部维度、访问锚点与数据库统计；
-- `recall_by_anchor`：按命名锚点做大圆球面距离召回，返回 `id/title/path/summary/distance_rad/values`；
-- `recall_at`：按任意两维与 `(a, b)` 坐标召回；
-- `search_cards`：按标题 / path / 短说明全局搜索（可含归档）；
+- `recall_by_anchor`：按命名锚点召回；默认 `metric="value"`（atan 分位距离，正负大数分离），也可传 `metric="sphere"` 用球面大圆角距；返回 `metric/distance/value_distance/distance_rad`；
+- `recall_at`：按任意两维与 `(a, b)` 坐标召回，同样支持 `metric="value" | "sphere"`（默认 `value`）；
+- `search_cards`：SQLite FTS5（trigram）按标题 / path / 短说明 / tags 搜索，支持 `tag/path_prefix/kind/updated_after/sort` 过滤；
+- `get_related_cards`：按 `id` 或 `path` 返回相关卡片（真实出链/反链、二跳、共引、共享稀有标签），含 `relatedScore` 与 `reasons`；
 - `get_card`：按 `id` 或 `path` 读单卡完整元数据；
 - `create_card`：新建知识卡片；
 - `update_card`：修改标题、短说明、`path`、`archived` 或维度值；
@@ -82,12 +83,14 @@ MCP 客户端配置命令示例（把绝对路径换成本机仓库路径）：
 
 - `GET /api/health`：状态与统计（active/archived 卡片数、维度数、锚点数）
 - `GET /api/state` / `PUT /api/state`：读取完整画布 / 整库导入快照（保留归档行）
-- `GET /api/cards?q=&limit=&offset=&archived=true`：SQLite 全局搜索
+- `GET /api/cards?q=&tag=&path_prefix=&kind=&updated_after=&sort=&limit=&offset=&archived=true`：SQLite FTS5 全局搜索与过滤
 - `POST /api/cards`、`GET/PATCH/DELETE /api/cards/:id`：单卡读取/写入（`path` 也可作为 `:id`）
+- `GET /api/cards/:id/related?limit=`：相关卡片排序与原因
+- `GET /api/cards/:id/content`：按卡片 path 只读返回 Markdown 原文（2 MB 上限）
 - `PUT /api/dimensions`、`PUT /api/view`、`PUT /api/anchors`：维度、视角、锚点
 - 非 `/api/*` 请求：有 `dist/index.html` 时托管静态页，否则走 Vite 中间件
 
-SQLite 表：`dimensions`、`cards`、`card_values`、`anchors`、`settings`。备份可直接复制 `data/text-recall.db*`（先停服务最稳），导出整库快照用 `curl http://127.0.0.1:8789/api/state`。
+SQLite 表：`dimensions`、`cards`、`card_values`、`card_links`、`card_tags`、`card_fts`（FTS5）、`anchors`、`settings`。备份可直接复制 `data/text-recall.db*`（先停服务最稳），导出整库快照用 `curl http://127.0.0.1:8789/api/state`。
 
 ## 画布规则
 
