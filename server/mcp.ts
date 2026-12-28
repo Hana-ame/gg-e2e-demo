@@ -56,6 +56,9 @@ function formatCard(card: StoredCard): JsonObject {
     archived: card.archived,
     createdAt: card.createdAt,
     updatedAt: card.updatedAt,
+    tags: card.tags,
+    inLinks: card.inLinks,
+    outLinks: card.outLinks,
     values: card.values,
   };
 }
@@ -129,7 +132,7 @@ const TOOLS = [
   },
   {
     name: 'search_cards',
-    description: 'Search local knowledge cards by title, path or short summary.',
+    description: 'Search local knowledge cards by title, path, summary or tags (SQLite FTS5). Supports facet filters: tag, path_prefix, kind (note/index), updated_after, sort (relevance/updated/links).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -137,8 +140,26 @@ const TOOLS = [
         limit: { type: 'number', description: '1-500, default 50' },
         offset: { type: 'number', default: 0 },
         include_archived: { type: 'boolean', default: false },
+        tag: { type: 'string', description: 'Only cards carrying this tag' },
+        path_prefix: { type: 'string', description: 'Only cards whose path starts with this prefix, e.g. indexes/' },
+        kind: { type: 'string', enum: ['note', 'index'] },
+        updated_after: { type: 'number', description: 'Minimum updatedAt epoch milliseconds' },
+        sort: { type: 'string', enum: ['relevance', 'updated', 'links'] },
       },
       required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_related_cards',
+    description: 'Get cards related to a card by real links, backlinks, 2-hop links, shared tags and co-citation. Long bodies stay on disk; use the returned path to read them.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        path: { type: 'string' },
+        limit: { type: 'number', description: '1-50, default 15' },
+      },
       additionalProperties: false,
     },
   },
@@ -318,13 +339,34 @@ function callTool(db: CanvasDb, name: string, rawArgs: unknown): JsonObject {
     }
     case 'search_cards': {
       const query = asString(args.query) ?? '';
+      const kindRaw = asString(args.kind);
+      const sortRaw = asString(args.sort);
       const result = db.searchCards({
         query,
         limit: asNumber(args.limit) ?? 50,
         offset: asNumber(args.offset) ?? 0,
         includeArchived: asBoolean(args.include_archived) === true,
+        tag: asString(args.tag),
+        pathPrefix: asString(args.path_prefix),
+        kind: kindRaw === 'index' || kindRaw === 'note' ? kindRaw : undefined,
+        updatedAfter: asNumber(args.updated_after),
+        sort: sortRaw === 'updated' || sortRaw === 'links' || sortRaw === 'relevance' ? sortRaw : undefined,
       });
       return { total: result.total, items: result.items.map(formatCard) };
+    }
+    case 'get_related_cards': {
+      const selector = selectorFrom(args);
+      const related = db.getRelatedCards(selector, { limit: asNumber(args.limit) ?? 15 });
+      if (related === null) throw toolError('Card not found');
+      return {
+        source: selector,
+        total: related.length,
+        items: related.map((entry) => ({
+          ...formatCard(entry.card),
+          relatedScore: entry.score,
+          reasons: entry.reasons,
+        })),
+      };
     }
     case 'get_card': {
       const card = db.getCard(selectorFrom(args));

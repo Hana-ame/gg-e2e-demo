@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, join, relative, sep } from 'node:path';
 import { clampSummary, MAX_COORDINATE } from '../src/model.ts';
-import type { AutoDimensionDef, SyncCardInput, SyncResult } from './db.ts';
+import { normalizeTags, type AutoDimensionDef, type CardLinkInput, type SyncCardInput, type SyncResult } from './db.ts';
 
 export const AUTO_DIMENSIONS: AutoDimensionDef[] = [
   { id: 'auto-time', name: '自动·时间', color: '#b3a78f', owner: 'auto' },
@@ -26,6 +26,8 @@ export type ScanResult = {
   elapsedMs: number;
 };
 
+type RawLink = { target: string; kind: 'wikilink' | 'markdown' };
+
 type ParsedDoc = {
   path: string;
   title: string;
@@ -35,19 +37,38 @@ type ParsedDoc = {
   bytes: number;
   links: number;
   kind: 'note' | 'index';
+  tags: string[];
+  rawLinks: RawLink[];
+  linkInputs: CardLinkInput[];
 };
 
-function parseFrontmatter(source: string): { attrs: Record<string, string>; body: string } {
+function parseFrontmatter(source: string): {
+  attrs: Record<string, string>;
+  listAttrs: Record<string, string[]>;
+  body: string;
+} {
   const normalized = source.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
-  if (!normalized.startsWith('---\n')) return { attrs: {}, body: normalized };
+  if (!normalized.startsWith('---\n')) return { attrs: {}, listAttrs: {}, body: normalized };
   const end = normalized.indexOf('\n---', 4);
-  if (end < 0) return { attrs: {}, body: normalized };
+  if (end < 0) return { attrs: {}, listAttrs: {}, body: normalized };
   const header = normalized.slice(4, end);
   const afterHeader = normalized.slice(end + 4);
   const attrs: Record<string, string> = {};
-  for (const line of header.split('\n')) {
-    const match = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line.trim());
-    if (!match) continue;
+  const listAttrs: Record<string, string[]> = {};
+  let currentListKey: string | null = null;
+  for (const rawLine of header.split('\n')) {
+    const line = rawLine.trim();
+    const listMatch = /^-\s+(.*)$/.exec(line);
+    if (listMatch && currentListKey) {
+      listAttrs[currentListKey].push(listMatch[1].trim());
+      continue;
+    }
+    const match = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
+    if (!match) {
+      currentListKey = null;
+      continue;
+    }
+    const key = match[1].toLowerCase();
     let value = match[2].trim();
     if (
       (value.startsWith('"') && value.endsWith('"')) ||
@@ -55,9 +76,36 @@ function parseFrontmatter(source: string): { attrs: Record<string, string>; body
     ) {
       value = value.slice(1, -1);
     }
-    attrs[match[1].toLowerCase()] = value;
+    attrs[key] = value;
+    if (value === '') {
+      currentListKey = key;
+      listAttrs[key] = listAttrs[key] ?? [];
+    } else {
+      currentListKey = null;
+    }
   }
-  return { attrs, body: afterHeader.replace(/^---\n?/, '') };
+  return { attrs, listAttrs, body: afterHeader.replace(/^---\n?/, '') };
+}
+
+function splitTagValues(raw: string): string[] {
+  let value = raw.trim();
+  if (value.startsWith('[') && value.endsWith(']')) value = value.slice(1, -1);
+  return value
+    .split(/[,，;；]/)
+    .map((item) => item.trim().replace(/^['"]|['"]$/g, ''))
+    .filter(Boolean);
+}
+
+function collectTags(
+  attrs: Record<string, string>,
+  listAttrs: Record<string, string[]>,
+): string[] {
+  const raw: string[] = [];
+  for (const key of ['tags', 'tag', 'keywords']) {
+    if (attrs[key]) raw.push(...splitTagValues(attrs[key]));
+    for (const item of listAttrs[key] ?? []) raw.push(...splitTagValues(item));
+  }
+  return normalizeTags(raw);
 }
 
 function firstHeading(body: string): string {
@@ -113,10 +161,107 @@ function parseUpdated(value: string | undefined, fallbackMs: number): number {
   return Math.round(fallbackMs);
 }
 
-function countLinks(body: string): number {
-  const wiki = body.match(/\[\[[^\]]+\]\]/g)?.length ?? 0;
-  const markdown = body.match(/\]\([^)]+\)/g)?.length ?? 0;
-  return wiki + markdown;
+function extractRawLinks(body: string): RawLink[] {
+  const links: RawLink[] = [];
+  const wikiRe = /\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]+)?\]\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = wikiRe.exec(body)) !== null) {
+    const target = match[1].trim();
+    if (target) links.push({ target, kind: 'wikilink' });
+  }
+  const markdownRe = /(!?)\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  while ((match = markdownRe.exec(body)) !== null) {
+    if (match[1] === '!') continue;
+    const rawTarget = match[3].trim();
+    if (!rawTarget || /^(https?:|mailto:|tel:|data:|#)/i.test(rawTarget)) continue;
+    links.push({ target: rawTarget, kind: 'markdown' });
+  }
+  return links;
+}
+
+function normalizePosixPath(value: string): string {
+  const parts: string[] = [];
+  for (const segment of value.replaceAll('\\', '/').split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') parts.pop();
+    else parts.push(segment);
+  }
+  return parts.join('/');
+}
+
+function posixDirname(value: string): string {
+  const index = value.lastIndexOf('/');
+  return index >= 0 ? value.slice(0, index) : '';
+}
+
+function resolveDocLinks(docs: ParsedDoc[]): Map<string, CardLinkInput[]> {
+  const pathSet = new Set<string>();
+  const lowerPath = new Map<string, string>();
+  const byKey = new Map<string, string[]>();
+  const addKey = (key: string, path: string) => {
+    const normalized = key.trim().toLowerCase();
+    if (!normalized) return;
+    const bucket = byKey.get(normalized) ?? [];
+    if (!bucket.includes(path)) bucket.push(path);
+    byKey.set(normalized, bucket);
+  };
+  for (const doc of docs) {
+    pathSet.add(doc.path);
+    lowerPath.set(doc.path.toLowerCase(), doc.path);
+    const base = basename(doc.path, '.md').toLowerCase();
+    addKey(base, doc.path);
+    addKey(doc.title.toLowerCase(), doc.path);
+    // Full path without .md also resolves in wikilinks.
+    addKey(doc.path.replace(/\.md$/i, '').toLowerCase(), doc.path);
+  }
+
+  const result = new Map<string, CardLinkInput[]>();
+  for (const doc of docs) {
+    const resolved = new Map<string, 'wikilink' | 'markdown'>();
+    for (const link of doc.rawLinks) {
+      let candidate = '';
+      if (link.kind === 'wikilink') {
+        const target = link.target.replaceAll('\\', '/').trim().replace(/^\.\//, '');
+        if (!target) continue;
+        if (pathSet.has(target)) candidate = target;
+        else if (pathSet.has(`${target}.md`)) candidate = `${target}.md`;
+        else if (lowerPath.has(target.toLowerCase())) candidate = lowerPath.get(target.toLowerCase()) as string;
+        else if (lowerPath.has(`${target}.md`.toLowerCase())) {
+          candidate = lowerPath.get(`${target}.md`.toLowerCase()) as string;
+        } else {
+          const base = target.split('/').pop()?.replace(/\.md$/i, '').toLowerCase() ?? '';
+          candidate = byKey.get(base)?.[0] ?? '';
+        }
+      } else {
+        let target = link.target.replaceAll('\\', '/').trim();
+        try {
+          target = decodeURIComponent(target);
+        } catch {
+          // Keep the raw target.
+        }
+        target = target.split('?')[0].split('#')[0];
+        if (!target || /^[a-z][a-z0-9+.-]*:/i.test(target)) continue;
+        const joined = normalizePosixPath(
+          posixDirname(doc.path) ? `${posixDirname(doc.path)}/${target}` : target,
+        );
+        if (pathSet.has(joined)) candidate = joined;
+        else if (pathSet.has(`${joined}.md`)) candidate = `${joined}.md`;
+        else {
+          const base = target.split('/').pop()?.replace(/\.md$/i, '').toLowerCase() ?? '';
+          candidate = byKey.get(base)?.[0] ?? '';
+        }
+      }
+      if (!candidate || candidate === doc.path) continue;
+      if (!resolved.has(candidate)) resolved.set(candidate, link.kind);
+    }
+    result.set(
+      doc.path,
+      [...resolved.entries()]
+        .map(([target, kind]) => ({ target, kind }))
+        .sort((a, b) => a.target.localeCompare(b.target)),
+    );
+  }
+  return result;
 }
 
 async function listMarkdownFiles(dir: string): Promise<string[]> {
@@ -223,7 +368,7 @@ export async function scanKnowledgeBase(options: ScanOptions): Promise<ScanResul
     const fullPath = limited[index];
     try {
       const [info, raw] = await Promise.all([stat(fullPath), readFile(fullPath, 'utf8')]);
-      const { attrs, body } = parseFrontmatter(raw);
+      const { attrs, listAttrs, body } = parseFrontmatter(raw);
       const relativePath = relative(kbRoot, fullPath).split(sep).join('/');
       const title =
         stripInlineMarkdown(attrs.title || '') ||
@@ -233,7 +378,13 @@ export async function scanKnowledgeBase(options: ScanOptions): Promise<ScanResul
         attrs.summary || attrs.description || firstParagraph(body) || title,
       );
       const hash = createHash('sha1').update(raw).digest('hex').slice(0, 10);
-      const links = countLinks(body);
+      const rawLinks = extractRawLinks(body);
+      const frontmatterLinkText = ['related', 'links', 'up', 'parent', 'children', 'see_also']
+        .flatMap((key) => [attrs[key], ...(listAttrs[key] ?? [])])
+        .filter((value): value is string => Boolean(value && value.trim()))
+        .join('\n');
+      if (frontmatterLinkText) rawLinks.push(...extractRawLinks(frontmatterLinkText));
+      const tags = collectTags(attrs, listAttrs);
       const kind: 'note' | 'index' = relativePath.startsWith('indexes/') ? 'index' : 'note';
       docs.push({
         path: relativePath,
@@ -242,8 +393,11 @@ export async function scanKnowledgeBase(options: ScanOptions): Promise<ScanResul
         hash,
         updatedAt: parseUpdated(attrs.updated, info.mtimeMs),
         bytes: info.size,
-        links,
+        links: rawLinks.length,
         kind,
+        tags,
+        rawLinks,
+        linkInputs: [],
       });
     } catch {
       skipped += 1;
@@ -251,6 +405,12 @@ export async function scanKnowledgeBase(options: ScanOptions): Promise<ScanResul
     if (options.onProgress && (index % 500 === 0 || index === limited.length - 1)) {
       options.onProgress(index + 1, limited.length);
     }
+  }
+
+  const resolvedLinks = resolveDocLinks(docs);
+  for (const doc of docs) {
+    doc.linkInputs = resolvedLinks.get(doc.path) ?? [];
+    doc.links = doc.linkInputs.length;
   }
 
   const timeRanks = stereographicRanks(docs, (doc) => doc.updatedAt);
@@ -263,6 +423,8 @@ export async function scanKnowledgeBase(options: ScanOptions): Promise<ScanResul
     summary: doc.summary,
     sourceHash: doc.hash,
     updatedAt: doc.updatedAt,
+    tags: doc.tags,
+    links: doc.linkInputs,
     values: {
       'auto-time': timeRanks.get(doc.path) ?? 0,
       'auto-link': doc.links > 0 ? (linkRanks.get(doc.path) ?? 0) : 0,

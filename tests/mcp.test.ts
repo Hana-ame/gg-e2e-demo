@@ -88,6 +88,7 @@ test('MCP stdio server lists anchors, searches and modifies cards, positions and
       'recall_by_anchor',
       'recall_at',
       'search_cards',
+      'get_related_cards',
       'get_card',
       'create_card',
       'update_card',
@@ -108,6 +109,23 @@ test('MCP stdio server lists anchors, searches and modifies cards, positions and
     );
     const found = (searched.items as Array<JsonRecord>)[0];
     assert.equal(found.path, 'notes/mcp-test.md');
+
+    const faceted = parseToolPayload(
+      await request('tools/call', {
+        name: 'search_cards',
+        arguments: { query: 'mcp-test', kind: 'note', sort: 'links' },
+      }),
+    );
+    assert.equal((faceted.items as Array<JsonRecord>).length, 1);
+
+    const related = parseToolPayload(
+      await request('tools/call', {
+        name: 'get_related_cards',
+        arguments: { path: 'notes/mcp-test.md', limit: 3 },
+      }),
+    );
+    assert.equal(related.total, 0);
+    assert.ok(Array.isArray(related.items));
 
     const moved = parseToolPayload(
       await request('tools/call', {

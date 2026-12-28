@@ -22,6 +22,8 @@ import {
 import {
   applyCanvasDiff,
   fetchCanvasState,
+  fetchCardContent,
+  fetchRelatedCards,
   searchCards,
   type RemoteCard,
 } from './api';
@@ -70,10 +72,12 @@ function EditableNumber({
   value,
   onChange,
   ariaLabel,
+  disabled = false,
 }: {
   value: number;
   onChange: (value: number) => void;
   ariaLabel: string;
+  disabled?: boolean;
 }) {
   const [draft, setDraft] = useState<string>(() => String(roundValue(value)));
   const committedRef = useRef<number>(roundValue(value));
@@ -119,7 +123,11 @@ function EditableNumber({
       spellCheck={false}
       aria-label={ariaLabel}
       value={draft}
-      onChange={(event) => handleChange(event.target.value)}
+      disabled={disabled}
+      onChange={(event) => {
+        if (disabled) return;
+        handleChange(event.target.value);
+      }}
       onBlur={handleBlur}
       onKeyDown={(event) => {
         if (event.key === 'Enter') event.currentTarget.blur();
@@ -175,6 +183,15 @@ export default function App() {
   const [globalSearchLoading, setGlobalSearchLoading] = useState(false);
   const [globalSearchError, setGlobalSearchError] = useState<string | null>(null);
   const [selection, setSelection] = useState<Selection>(null);
+  const [relatedCards, setRelatedCards] = useState<RemoteCard[]>([]);
+  const [scopeMode, setScopeMode] = useState<'all' | 'indexes' | 'related'>('indexes');
+  const [relatedLoading, setRelatedLoading] = useState(false);
+  const [cardPreview, setCardPreview] = useState<{
+    id: string;
+    loading: boolean;
+    content?: string;
+    error?: string;
+  } | null>(null);
   const [selectedClusterIds, setSelectedClusterIds] = useState<string[] | null>(null);
   const [clusterQuery, setClusterQuery] = useState('');
   const [clusterListLimit, setClusterListLimit] = useState(MAX_CLUSTER_LIST_ROWS);
@@ -390,6 +407,59 @@ export default function App() {
     state.dimensions.find((dim) => dim.id === state.view.dimY) ?? state.dimensions[1];
   const highlightTextId = hoverTextId ?? (selectedText ? selectedText.id : null);
 
+  useEffect(() => {
+    setCardPreview(null);
+    if (!selectedText) {
+      setRelatedCards([]);
+      setRelatedLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setRelatedCards([]);
+    setRelatedLoading(true);
+    fetchRelatedCards(selectedText.id, 8, controller.signal)
+      .then((response) => {
+        if (!controller.signal.aborted) setRelatedCards(response.items);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setRelatedCards([]);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRelatedLoading(false);
+      });
+    return () => controller.abort();
+  }, [selectedText?.id]);
+
+  const loadSelectedContent = async () => {
+    if (!selectedText) return;
+    const id = selectedText.id;
+    setCardPreview({ id, loading: true });
+    try {
+      const response = await fetchCardContent(id);
+      setCardPreview({ id, loading: false, content: response.content });
+    } catch (error) {
+      setCardPreview({
+        id,
+        loading: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  const displayedTexts = useMemo(() => {
+    if (scopeMode === 'indexes') {
+      return state.texts.filter((text) => text.path.startsWith('indexes/'));
+    }
+    if (scopeMode === 'related') {
+      const ids = new Set<string>();
+      if (selectedText) ids.add(selectedText.id);
+      for (const card of relatedCards) ids.add(card.id);
+      if (ids.size === 0) return state.texts.filter((text) => text.path.startsWith('indexes/'));
+      return state.texts.filter((text) => ids.has(text.id));
+    }
+    return state.texts;
+  }, [state.texts, scopeMode, selectedText, relatedCards]);
+
   const selectedClusterTexts = useMemo(() => {
     if (!selectedClusterIds) return [] as TextItem[];
     return selectedClusterIds
@@ -454,6 +524,9 @@ export default function App() {
     setState((current) => {
       const dimX = current.view.dimX;
       const dimY = current.view.dimY;
+      const dimXDef = current.dimensions.find((dim) => dim.id === dimX);
+      const dimYDef = current.dimensions.find((dim) => dim.id === dimY);
+      if (dimXDef?.owner === 'auto' || dimYDef?.owner === 'auto') return current;
       const idx = current.texts.findIndex((item) => item.id === id);
       if (idx < 0) return current;
       const nextTexts = current.texts.slice();
@@ -506,9 +579,10 @@ export default function App() {
     sphereRef.current?.lookAt(p, zoom);
   };
 
-  const focusSearchCard = (card: RemoteCard) => {
+  const focusSearchCard = (card: RemoteCard, preserveScope = false) => {
     const text = textById.get(card.id);
     if (!text) return;
+    if (!preserveScope) setScopeMode('all');
     setRotationDirection(null);
     setSelection({ kind: 'text', id: text.id });
     setSelectedClusterIds(null);
@@ -703,7 +777,7 @@ export default function App() {
       <div ref={canvasRootRef} className="canvas-root">
         <SphereCanvas
           ref={sphereRef}
-          texts={state.texts}
+          texts={displayedTexts}
           agents={state.agents}
           dimensions={state.dimensions}
           dimX={axisDimX}
@@ -713,6 +787,7 @@ export default function App() {
           selectedAgentId={selectedAgentId}
           highlightTextId={highlightTextId}
           rotationDirection={rotationDirection}
+          cardDragEnabled={axisDimX?.owner !== 'auto' && axisDimY?.owner !== 'auto'}
           onStopRotation={stopRotation}
           onSelectText={handleSelectText}
           onSelectCluster={handleSelectCluster}
@@ -761,6 +836,21 @@ export default function App() {
                     {dim.name}
                   </option>
                 ))}
+              </select>
+            </label>
+            <label className="axis-select">
+              <span className="axis-key">域</span>
+              <select
+                value={scopeMode}
+                onChange={(event) =>
+                  setScopeMode(event.target.value as 'all' | 'indexes' | 'related')
+                }
+                aria-label="画布显示范围"
+                title="全部 27k / 索引骨架 / 当前卡片的相关子图"
+              >
+                <option value="indexes">索引骨架 · {state.texts.filter((text) => text.path.startsWith('indexes/')).length}</option>
+                <option value="related">相关子图 · 当前卡</option>
+                <option value="all">全部 · {state.texts.length}</option>
               </select>
             </label>
           </div>
@@ -1165,6 +1255,7 @@ export default function App() {
             <div className="dim-editor-list">
               {state.dimensions.map((dim) => {
                 const value = getValue(selectedText, dim.id);
+                const isAutoDim = dim.owner === 'auto';
                 return (
                   <div className="dim-editor-row" key={dim.id}>
                     <div className="dim-editor-name">
@@ -1172,10 +1263,16 @@ export default function App() {
                       <span>{dim.name}</span>
                       {dim.id === state.view.dimX && <em className="axis-flag">X</em>}
                       {dim.id === state.view.dimY && <em className="axis-flag">Y</em>}
+                      {isAutoDim && (
+                        <em className="axis-flag" title="由 sync:kb 自动计算，页面只读">
+                          自动
+                        </em>
+                      )}
                     </div>
                     <div className="dim-editor-input">
                       <EditableNumber
                         value={value}
+                        disabled={isAutoDim}
                         onChange={(next) => updateTextValue(selectedText.id, dim.id, next)}
                         ariaLabel={`${selectedText.title} 的 ${dim.name}`}
                       />
@@ -1191,8 +1288,38 @@ export default function App() {
             </div>
             <p className="micro-note">
               当前映射：{axisDimX.name}（X） × {axisDimY.name}（Y）。
-              选中后可直接拖动地图上的高亮圆点反向修改这两个坐标。
+              {axisDimX?.owner === 'auto' || axisDimY?.owner === 'auto'
+                ? ' 自动维度由 sync:kb 计算，页面只读；切到两个手动维度后才可拖动卡片改坐标。'
+                : ' 选中后可直接拖动地图上的高亮圆点反向修改这两个坐标。'}
             </p>
+
+            <div className="section-title">
+              <span>相关卡片</span>
+              <span className="section-meta">
+                {relatedLoading ? '读取中…' : `${relatedCards.length} 张 · 链接 / 标签`}
+              </span>
+            </div>
+            <div className="related-list">
+              {relatedCards.map((card) => (
+                <button
+                  key={card.id}
+                  type="button"
+                  className="related-row"
+                  onClick={() => {
+                    setScopeMode('related');
+                    focusSearchCard(card, true);
+                  }}
+                >
+                  <span className="related-title">{card.title}</span>
+                  <span className="related-meta">
+                    {[card.path, ...(card.reasons ?? [])].join(' · ')}
+                  </span>
+                </button>
+              ))}
+              {!relatedLoading && relatedCards.length === 0 && (
+                <p className="micro-note">没有解析到链接、反链或共享标签。</p>
+              )}
+            </div>
 
             <div className="danger-row">
               <button
@@ -1212,12 +1339,29 @@ export default function App() {
               </button>
               <button
                 type="button"
+                className="btn"
+                onClick={() => void loadSelectedContent()}
+                disabled={cardPreview?.id === selectedText.id && cardPreview.loading}
+              >
+                <Search size={14} /> {cardPreview?.id === selectedText.id && cardPreview.content ? '刷新正文' : '读取正文'}
+              </button>
+              <button
+                type="button"
                 className="btn danger"
                 onClick={() => deleteText(selectedText.id)}
               >
                 <Trash2 size={14} /> 删除文本
               </button>
             </div>
+            {cardPreview?.id === selectedText.id && (
+              <div className="card-preview-block">
+                {cardPreview.loading && <p className="micro-note">正在读取 Markdown 原文…</p>}
+                {cardPreview.error && <p className="micro-note">{cardPreview.error}</p>}
+                {cardPreview.content !== undefined && (
+                  <pre className="card-preview">{cardPreview.content}</pre>
+                )}
+              </div>
+            )}
           </div>
         )}
 

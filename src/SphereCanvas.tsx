@@ -45,6 +45,7 @@ export type SphereCanvasProps = {
   selectedTextId: string | null;
   selectedAgentId: string | null;
   highlightTextId: string | null;
+  cardDragEnabled?: boolean;
   rotationDirection: RotationDirection;
   onStopRotation: () => void;
   onSelectText: (id: string) => void;
@@ -1023,8 +1024,8 @@ export const SphereCanvas = forwardRef<SphereCanvasHandle, SphereCanvasProps>(fu
         return;
       }
 
-      // 2. Check dragging currently selected card
-      if (p.selectedTextId) {
+      // 2. Check dragging currently selected card (manual axes only)
+      if (p.selectedTextId && p.cardDragEnabled !== false) {
         const selIdx = buf.idToIndex.get(p.selectedTextId);
         if (selIdx !== undefined) {
           const proj = projectSphereToScreen(

@@ -6,7 +6,28 @@ import type {
 } from './model';
 import type { CanvasDiff } from './sync';
 
-export type RemoteCard = TextItem & { archived?: boolean };
+export type RemoteCard = TextItem & {
+  archived?: boolean;
+  tags?: string[];
+  inLinks?: number;
+  outLinks?: number;
+  relatedScore?: number;
+  reasons?: string[];
+};
+
+export type RelatedCardsResponse = {
+  total: number;
+  items: RemoteCard[];
+};
+
+export type CardContentResponse = {
+  id: string;
+  title: string;
+  path: string;
+  content: string;
+  bytes: number;
+  truncated: boolean;
+};
 
 export type CardSearchResponse = {
   total: number;
@@ -81,6 +102,41 @@ export async function searchCards(
       signal: options.signal,
     },
     '搜索知识卡片失败',
+  );
+}
+
+export async function fetchRelatedCards(
+  id: string,
+  limit = 8,
+  signal?: AbortSignal,
+): Promise<RelatedCardsResponse> {
+  const params = new URLSearchParams();
+  params.set('limit', String(limit));
+  return requestJson<RelatedCardsResponse>(
+    `/api/cards/${encodeURIComponent(id)}/related?${params.toString()}`,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal,
+    },
+    '读取相关卡片失败',
+  );
+}
+
+export async function fetchCardContent(
+  id: string,
+  signal?: AbortSignal,
+): Promise<CardContentResponse> {
+  return requestJson<CardContentResponse>(
+    `/api/cards/${encodeURIComponent(id)}/content`,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal,
+    },
+    '读取卡片正文失败',
   );
 }
 

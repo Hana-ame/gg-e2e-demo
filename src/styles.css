@@ -1561,3 +1561,73 @@ body.is-dragging * {
 .search-more-note {
   padding: 4px 2px;
 }
+
+.related-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 230px;
+  overflow-y: auto;
+  margin-bottom: 10px;
+}
+
+.related-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(24, 29, 28, 0.62);
+  text-align: left;
+  cursor: pointer;
+}
+
+.related-row:hover {
+  border-color: rgba(197, 209, 203, 0.32);
+  background: rgba(31, 37, 36, 0.82);
+}
+
+.related-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: #eef3f0;
+}
+
+.related-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-size: 11px;
+  color: #8fa69c;
+}
+
+.num-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.card-preview-block {
+  margin-top: 10px;
+}
+
+.card-preview {
+  max-height: 280px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(14, 18, 17, 0.72);
+  color: #dbe4df;
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

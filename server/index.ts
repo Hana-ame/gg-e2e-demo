@@ -12,8 +12,15 @@ const DIST_DIR = resolve(ROOT, 'dist');
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 8789);
 const DB_PATH = process.env.TEXT_RECALL_DB || resolve(ROOT, 'data', 'text-recall.db');
+const KB_ROOT_CANDIDATES = [process.env.TEXT_RECALL_KB_ROOT, process.env.KB_ROOT, '/mnt/e/knowledge-base', 'E:\\knowledge-base'].filter(
+  (value): value is string => Boolean(value && value.trim()),
+);
+const KB_ROOT = resolve(
+  KB_ROOT_CANDIDATES.find((candidate) => existsSync(candidate)) ?? KB_ROOT_CANDIDATES[0] ?? '/mnt/e/knowledge-base',
+);
 const API_ONLY = process.argv.includes('--api-only');
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
+const MAX_CONTENT_BYTES = 2 * 1024 * 1024;
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -109,11 +116,22 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     if (req.method === 'GET') {
       const limit = Number(url.searchParams.get('limit') || 50);
       const offset = Number(url.searchParams.get('offset') || 0);
+      const kindRaw = url.searchParams.get('kind');
+      const sortRaw = url.searchParams.get('sort');
+      const updatedAfterRaw = url.searchParams.get('updated_after');
+      const updatedAfter = updatedAfterRaw !== null && Number.isFinite(Number(updatedAfterRaw))
+        ? Number(updatedAfterRaw)
+        : undefined;
       const result = db.searchCards({
         query: url.searchParams.get('q') || '',
         limit: Number.isFinite(limit) ? limit : 50,
         offset: Number.isFinite(offset) ? offset : 0,
         includeArchived: url.searchParams.get('archived') === 'true',
+        tag: url.searchParams.get('tag') || undefined,
+        pathPrefix: url.searchParams.get('path_prefix') || undefined,
+        kind: kindRaw === 'index' || kindRaw === 'note' ? kindRaw : undefined,
+        updatedAfter,
+        sort: sortRaw === 'updated' || sortRaw === 'links' || sortRaw === 'relevance' ? sortRaw : undefined,
       });
       sendJson(res, 200, result);
       return;
@@ -135,6 +153,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
         createdAt: typeof record.createdAt === 'number' ? record.createdAt : undefined,
         updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : undefined,
         values,
+        tags: Array.isArray(record.tags) ? record.tags.map((tag) => String(tag)) : undefined,
       };
       const card = db.createCard(input);
       sendJson(res, 201, card);
@@ -142,6 +161,79 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
     }
     res.setHeader('Allow', 'GET, POST');
     sendJson(res, 405, { error: 'Method not allowed.' });
+    return;
+  }
+
+  const contentMatch = /^\/api\/cards\/(.+)\/content$/.exec(url.pathname);
+  if (contentMatch) {
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', 'GET');
+      sendJson(res, 405, { error: 'Method not allowed.' });
+      return;
+    }
+    const cardId = decodeURIComponent(contentMatch[1]);
+    const card = db.getCard(cardId);
+    if (!card) {
+      sendJson(res, 404, { error: 'Card not found.' });
+      return;
+    }
+    if (!card.path) {
+      sendJson(res, 404, { error: 'Card has no path.' });
+      return;
+    }
+    const target = resolve(KB_ROOT, card.path);
+    if (target !== KB_ROOT && !target.startsWith(`${KB_ROOT}${sep}`)) {
+      sendJson(res, 403, { error: 'Card path is outside the knowledge base.' });
+      return;
+    }
+    try {
+      const info = await stat(target);
+      if (!info.isFile()) {
+        sendJson(res, 404, { error: 'Source file not found.' });
+        return;
+      }
+      if (info.size > MAX_CONTENT_BYTES) {
+        sendJson(res, 413, { error: 'Source file is larger than 2 MB.' });
+        return;
+      }
+      const content = await readFile(target, 'utf8');
+      sendJson(res, 200, {
+        id: card.id,
+        title: card.title,
+        path: card.path,
+        content,
+        bytes: info.size,
+        truncated: false,
+      });
+      return;
+    } catch {
+      sendJson(res, 404, { error: 'Source file not found.' });
+      return;
+    }
+  }
+
+  const relatedMatch = /^\/api\/cards\/(.+)\/related$/.exec(url.pathname);
+  if (relatedMatch) {
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', 'GET');
+      sendJson(res, 405, { error: 'Method not allowed.' });
+      return;
+    }
+    const cardId = decodeURIComponent(relatedMatch[1]);
+    const limit = Number(url.searchParams.get('limit') || 15);
+    const related = db.getRelatedCards(cardId, { limit: Number.isFinite(limit) ? limit : 15 });
+    if (related === null) {
+      sendJson(res, 404, { error: 'Card not found.' });
+      return;
+    }
+    sendJson(res, 200, {
+      total: related.length,
+      items: related.map((entry) => ({
+        ...entry.card,
+        relatedScore: entry.score,
+        reasons: entry.reasons,
+      })),
+    });
     return;
   }
 
@@ -172,6 +264,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
       if (record.updatedAt !== undefined) patch.updatedAt = Number(record.updatedAt);
       if (record.archived !== undefined) patch.archived = record.archived === true;
       if (record.values !== undefined) patch.values = parseValuesInput(record.values);
+      if (record.tags !== undefined) {
+        patch.tags = Array.isArray(record.tags) ? record.tags.map((tag) => String(tag)) : [];
+      }
       const card = db.updateCard(cardId, patch);
       sendJson(res, 200, card);
       return;

@@ -12,7 +12,17 @@ import {
   type TextItem,
 } from '../src/model.ts';
 
-export type StoredCard = TextItem & { archived: boolean };
+export type StoredCard = TextItem & {
+  archived: boolean;
+  tags: string[];
+  inLinks: number;
+  outLinks: number;
+};
+
+export type CardLinkInput = {
+  target: string;
+  kind?: 'wikilink' | 'markdown' | 'manual';
+};
 
 export type CardPatch = {
   title?: string;
@@ -22,6 +32,7 @@ export type CardPatch = {
   updatedAt?: number;
   archived?: boolean;
   values?: Record<string, number>;
+  tags?: string[];
 };
 
 export type NewCardInput = {
@@ -33,6 +44,7 @@ export type NewCardInput = {
   createdAt?: number;
   updatedAt?: number;
   values?: Record<string, number>;
+  tags?: string[];
 };
 
 export type CardSearchOptions = {
@@ -40,11 +52,26 @@ export type CardSearchOptions = {
   limit?: number;
   offset?: number;
   includeArchived?: boolean;
+  tag?: string;
+  pathPrefix?: string;
+  kind?: 'note' | 'index';
+  updatedAfter?: number;
+  sort?: 'relevance' | 'updated' | 'links';
 };
 
 export type CardSearchResult = {
   total: number;
   items: StoredCard[];
+};
+
+export type RelatedCardResult = {
+  card: StoredCard;
+  score: number;
+  reasons: string[];
+};
+
+export type RelatedCardsOptions = {
+  limit?: number;
 };
 
 export type AutoDimensionDef = {
@@ -61,6 +88,8 @@ export type SyncCardInput = {
   sourceHash: string;
   updatedAt: number;
   values: Record<string, number>;
+  tags?: string[];
+  links?: CardLinkInput[];
 };
 
 export type SyncResult = {
@@ -104,6 +133,7 @@ export type CanvasDb = {
   replaceAnchors(anchors: AgentAnchor[]): AgentAnchor[];
   upsertAnchor(input: AnchorInput): AgentAnchor;
   searchCards(options?: CardSearchOptions): CardSearchResult;
+  getRelatedCards(idOrPath: string, options?: RelatedCardsOptions): RelatedCardResult[] | null;
   getCard(idOrPath: string): StoredCard | null;
   createCard(input: NewCardInput): StoredCard;
   updateCard(idOrPath: string, patch: CardPatch): StoredCard;
@@ -156,10 +186,37 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS card_links (
+  source_card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  target_path TEXT NOT NULL,
+  target_card_id TEXT REFERENCES cards(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL DEFAULT 'wikilink',
+  PRIMARY KEY (source_card_id, target_path, kind)
+);
+
+CREATE TABLE IF NOT EXISTS card_tags (
+  card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  tag TEXT NOT NULL,
+  PRIMARY KEY (card_id, tag)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS card_fts USING fts5(
+  card_id UNINDEXED,
+  title,
+  path,
+  summary,
+  tags,
+  tokenize='trigram'
+);
+
 CREATE INDEX IF NOT EXISTS idx_cards_path ON cards(path);
 CREATE INDEX IF NOT EXISTS idx_cards_archived ON cards(archived);
 CREATE INDEX IF NOT EXISTS idx_cards_hash ON cards(source_hash);
 CREATE INDEX IF NOT EXISTS idx_card_values_dim ON card_values(dimension_id);
+CREATE INDEX IF NOT EXISTS idx_card_links_source ON card_links(source_card_id);
+CREATE INDEX IF NOT EXISTS idx_card_links_target ON card_links(target_card_id);
+CREATE INDEX IF NOT EXISTS idx_card_links_target_path ON card_links(target_path);
+CREATE INDEX IF NOT EXISTS idx_card_tags_tag ON card_tags(tag);
 `;
 
 type DimensionRow = {
@@ -221,6 +278,28 @@ export function cardIdForPath(path: string): string {
   return `card-${createHash('sha1').update(path).digest('hex').slice(0, 10)}`;
 }
 
+export function normalizeTag(value: unknown): string {
+  return String(value ?? '')
+    .trim()
+    .replace(/^#+/, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+export function normalizeTags(values: unknown): string[] {
+  if (!Array.isArray(values)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    const tag = normalizeTag(value);
+    if (!tag || tag.length > 80 || seen.has(tag)) continue;
+    seen.add(tag);
+    out.push(tag);
+    if (out.length >= 32) break;
+  }
+  return out;
+}
+
 function escapeLike(query: string): string {
   return query.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
 }
@@ -280,6 +359,138 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
   const upsertSetting = db.prepare(
     'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
   );
+  const upsertCardStmt = db.prepare(
+    `INSERT INTO cards (id, title, path, summary, source_hash, archived, created_at, updated_at, position)
+     VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       title = excluded.title,
+       path = excluded.path,
+       summary = excluded.summary,
+       source_hash = excluded.source_hash,
+       archived = 0,
+       created_at = excluded.created_at,
+       updated_at = excluded.updated_at,
+       position = excluded.position`,
+  );
+  const insertFts = db.prepare(
+    'INSERT INTO card_fts (card_id, title, path, summary, tags) VALUES (?, ?, ?, ?, ?)',
+  );
+  const deleteFts = db.prepare('DELETE FROM card_fts WHERE card_id = ?');
+  const clearLinks = db.prepare('DELETE FROM card_links');
+  const clearTags = db.prepare('DELETE FROM card_tags');
+  const insertLink = db.prepare(
+    `INSERT OR REPLACE INTO card_links (source_card_id, target_path, target_card_id, kind)
+     VALUES (?, ?, ?, ?)`,
+  );
+  const deleteTagsForCard = db.prepare('DELETE FROM card_tags WHERE card_id = ?');
+  const insertTag = db.prepare('INSERT OR IGNORE INTO card_tags (card_id, tag) VALUES (?, ?)');
+  const selectFtsRow = db.prepare(
+    `SELECT c.id, c.title, c.path, c.summary,
+            COALESCE((SELECT group_concat(t.tag, ' ') FROM card_tags t WHERE t.card_id = c.id), '') AS tags
+     FROM cards c WHERE c.id = ?`,
+  );
+  const selectAllFtsRows = db.prepare(
+    `SELECT c.id, c.title, c.path, c.summary,
+            COALESCE((SELECT group_concat(t.tag, ' ') FROM card_tags t WHERE t.card_id = c.id), '') AS tags
+     FROM cards c WHERE c.archived = 0`,
+  );
+
+  function writeFtsForCard(cardId: string): void {
+    deleteFts.run(cardId);
+    const row = selectFtsRow.get(cardId) as
+      | { id: string; title: string; path: string; summary: string; tags: string }
+      | undefined;
+    if (row) insertFts.run(row.id, row.title, row.path, row.summary, row.tags);
+  }
+
+  function rebuildFts(): void {
+    db.exec('DELETE FROM card_fts;');
+    const rows = selectAllFtsRows.all() as Array<{
+      id: string;
+      title: string;
+      path: string;
+      summary: string;
+      tags: string;
+    }>;
+    for (const row of rows) insertFts.run(row.id, row.title, row.path, row.summary, row.tags);
+  }
+
+  function writeTagsForCard(cardId: string, tags: unknown): void {
+    deleteTagsForCard.run(cardId);
+    for (const tag of normalizeTags(tags)) insertTag.run(cardId, tag);
+  }
+
+  function readTagsForCards(cardIds: string[]): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    for (const id of cardIds) out.set(id, []);
+    for (const group of chunks(cardIds, 500)) {
+      if (group.length === 0) continue;
+      const placeholders = group.map(() => '?').join(',');
+      const rows = db
+        .prepare(`SELECT card_id, tag FROM card_tags WHERE card_id IN (${placeholders}) ORDER BY tag ASC`)
+        .all(...group) as Array<{ card_id: string; tag: string }>;
+      for (const row of rows) {
+        const bucket = out.get(row.card_id);
+        if (bucket) bucket.push(row.tag);
+      }
+    }
+    return out;
+  }
+
+  function readLinkCountsForCards(cardIds: string[]): {
+    inLinks: Map<string, number>;
+    outLinks: Map<string, number>;
+  } {
+    const inLinks = new Map<string, number>();
+    const outLinks = new Map<string, number>();
+    for (const id of cardIds) {
+      inLinks.set(id, 0);
+      outLinks.set(id, 0);
+    }
+    for (const group of chunks(cardIds, 500)) {
+      if (group.length === 0) continue;
+      const placeholders = group.map(() => '?').join(',');
+      const outRows = db
+        .prepare(
+          `SELECT source_card_id AS id, COUNT(*) AS n FROM card_links
+           WHERE source_card_id IN (${placeholders}) GROUP BY source_card_id`,
+        )
+        .all(...group) as Array<{ id: string; n: number }>;
+      for (const row of outRows) outLinks.set(row.id, row.n);
+      const inRows = db
+        .prepare(
+          `SELECT target_card_id AS id, COUNT(*) AS n FROM card_links
+           WHERE target_card_id IN (${placeholders}) GROUP BY target_card_id`,
+        )
+        .all(...group) as Array<{ id: string; n: number }>;
+      for (const row of inRows) inLinks.set(row.id, row.n);
+    }
+    return { inLinks, outLinks };
+  }
+
+  function readStoredCards(rows: CardRow[], dimensions: Dimension[]): StoredCard[] {
+    const ids = rows.map((row) => row.id);
+    const valuesByCard = readValuesForCards(ids, dimensions);
+    const tagsByCard = readTagsForCards(ids);
+    const { inLinks, outLinks } = readLinkCountsForCards(ids);
+    return rows.map((row) =>
+      toTextItem(row, dimensions, valuesByCard, {
+        tags: tagsByCard.get(row.id) ?? [],
+        inLinks: inLinks.get(row.id) ?? 0,
+        outLinks: outLinks.get(row.id) ?? 0,
+      }),
+    );
+  }
+
+  function readCardRelations(cardId: string): { tags: string[]; inLinks: number; outLinks: number } {
+    const tags = readTagsForCards([cardId]).get(cardId) ?? [];
+    const counts = readLinkCountsForCards([cardId]);
+    return {
+      tags,
+      inLinks: counts.inLinks.get(cardId) ?? 0,
+      outLinks: counts.outLinks.get(cardId) ?? 0,
+    };
+  }
 
   function readDimensions(): Dimension[] {
     return (selectDims.all() as DimensionRow[]).map((row) => ({
@@ -317,6 +528,11 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
     row: CardRow,
     dimensions: Dimension[],
     valuesByCard: Map<string, Record<string, number>>,
+    relations: { tags: string[]; inLinks: number; outLinks: number } = {
+      tags: [],
+      inLinks: 0,
+      outLinks: 0,
+    },
   ): StoredCard {
     return {
       id: row.id,
@@ -327,11 +543,14 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       archived: row.archived === 1,
+      tags: relations.tags,
+      inLinks: relations.inLinks,
+      outLinks: relations.outLinks,
       values:
         valuesByCard.get(row.id) ??
         Object.fromEntries(dimensions.map((dim) => [dim.id, 0])),
     };
-    }
+  }
 
   function readView(dimensions: Dimension[]): CanvasState['view'] {
     const rawView = selectSetting.get('view') as SettingRow | undefined;
@@ -469,11 +688,18 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
     try {
       writeDimensions(state.dimensions);
 
-      // Active cards are fully owned by the snapshot; archived rows are kept for
-      // sync history and rename/restore checks.
-      db.exec('DELETE FROM cards WHERE archived = 0;');
+      // Active cards are owned by the snapshot, but links/tags live in side
+      // tables keyed by card id. Update rows in place so relations survive UI
+      // saves (previously DELETE + INSERT cascaded them away).
+      const existingActive = new Map<string, CardRow>();
+      for (const row of selectAllCards.all() as CardRow[]) {
+        if (row.archived === 0) existingActive.set(row.id, row);
+      }
+      const incomingIds = new Set<string>();
       state.texts.forEach((text, index) => {
-        insertCard.run(
+        incomingIds.add(text.id);
+        const previous = existingActive.get(text.id);
+        upsertCardStmt.run(
           text.id,
           text.title,
           normalizeCardPath(text.path),
@@ -487,7 +713,19 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
           const value = text.values[dim.id];
           insertValueSafe(text.id, dim.id, value);
         }
+        const changed =
+          !previous ||
+          previous.title !== text.title ||
+          previous.path !== normalizeCardPath(text.path) ||
+          previous.summary !== clampSummary(text.summary ?? '');
+        if (changed) writeFtsForCard(text.id);
       });
+      const deleteCardStmt = db.prepare('DELETE FROM cards WHERE id = ?');
+      for (const id of existingActive.keys()) {
+        if (incomingIds.has(id)) continue;
+        deleteFts.run(id);
+        deleteCardStmt.run(id);
+      }
 
       db.exec('DELETE FROM anchors;');
       state.agents.forEach((agent, index) => {
@@ -602,32 +840,227 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
     const offset = Math.max(0, Math.trunc(options.offset ?? 0));
     const query = String(options.query ?? '').trim();
     const includeArchived = options.includeArchived === true;
+    const tag = normalizeTag(options.tag ?? '');
+    const pathPrefix = normalizeCardPath(options.pathPrefix ?? '');
+    const kind =
+      options.kind === 'index' || options.kind === 'note' ? options.kind : undefined;
+    const updatedAfter = Number.isFinite(options.updatedAfter)
+      ? Math.trunc(options.updatedAfter as number)
+      : undefined;
+    const sort = options.sort ?? (query ? 'relevance' : 'updated');
 
-    const where: string[] = [];
-    const params: Array<string | number> = [];
-    if (!includeArchived) where.push('archived = 0');
-    if (query) {
-      const like = `%${escapeLike(query)}%`;
-      where.push("(title LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')");
-      params.push(like, like, like);
+    const filters: string[] = [];
+    const filterParams: Array<string | number> = [];
+    if (!includeArchived) filters.push('c.archived = 0');
+    if (tag) {
+      filters.push('EXISTS (SELECT 1 FROM card_tags ft WHERE ft.card_id = c.id AND ft.tag = ?)');
+      filterParams.push(tag);
     }
-    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    if (pathPrefix) {
+      filters.push("c.path LIKE ? ESCAPE '\\'");
+      filterParams.push(`${escapeLike(pathPrefix)}%`);
+    }
+    if (kind === 'index') filters.push("c.path LIKE 'indexes/%'");
+    else if (kind === 'note') filters.push("c.path NOT LIKE 'indexes/%'");
+    if (updatedAfter !== undefined) {
+      filters.push('c.updated_at >= ?');
+      filterParams.push(updatedAfter);
+    }
+
+    const terms = query.split(/\s+/).filter(Boolean);
+    const useFts =
+      terms.length > 0 && terms.every((term) => Array.from(term).length >= 3);
+    const ftsExpression = useFts
+      ? terms.map((term) => `"${term.replaceAll('"', '""')}"`).join(' AND ')
+      : '';
+
+    let fromClause = 'FROM cards c';
+    const whereClauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (useFts) {
+      fromClause = 'FROM card_fts JOIN cards c ON c.id = card_fts.card_id';
+      whereClauses.push('card_fts MATCH ?');
+      params.push(ftsExpression);
+    } else if (query) {
+      const like = `%${escapeLike(query)}%`;
+      whereClauses.push(
+        "(c.title LIKE ? ESCAPE '\\' OR c.path LIKE ? ESCAPE '\\' OR c.summary LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM card_tags lt WHERE lt.card_id = c.id AND lt.tag LIKE ? ESCAPE '\\'))",
+      );
+      params.push(like, like, like, like);
+    }
+    whereClauses.push(...filters);
+    params.push(...filterParams);
+    const clause = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
     const totalRow = db
-      .prepare(`SELECT COUNT(*) AS n FROM cards ${clause}`)
+      .prepare(`SELECT COUNT(*) AS n ${fromClause} ${clause}`)
       .get(...params) as { n: number };
+
+    let orderBy = 'c.archived ASC, c.updated_at DESC, c.position ASC, c.id ASC';
+    if (sort === 'links') {
+      orderBy =
+        '(SELECT COUNT(*) FROM card_links lk WHERE lk.target_card_id = c.id) DESC, c.updated_at DESC, c.id ASC';
+    } else if (sort === 'relevance' && useFts) {
+      orderBy = 'bm25(card_fts) ASC, c.updated_at DESC, c.id ASC';
+    }
     const rows = db
       .prepare(
-        `SELECT id, title, path, summary, source_hash, archived, created_at, updated_at, position
-         FROM cards ${clause}
-         ORDER BY archived ASC, updated_at DESC, position ASC, id ASC
+        `SELECT c.id, c.title, c.path, c.summary, c.source_hash, c.archived, c.created_at, c.updated_at, c.position
+         ${fromClause} ${clause}
+         ORDER BY ${orderBy}
          LIMIT ? OFFSET ?`,
       )
       .all(...params, limit, offset) as CardRow[];
-    const valuesByCard = readValuesForCards(rows.map((row) => row.id), dimensions);
     return {
       total: totalRow.n,
-      items: rows.map((row) => toTextItem(row, dimensions, valuesByCard)),
+      items: readStoredCards(rows, dimensions),
     };
+  }
+
+  function getRelatedCards(
+    idOrPath: string,
+    options: RelatedCardsOptions = {},
+  ): RelatedCardResult[] | null {
+    const source = findCardRow(idOrPath);
+    if (!source) return null;
+    const sourceId = source.id;
+    const limit = Math.min(50, Math.max(1, Math.trunc(options.limit ?? 15)));
+    const neighbors = new Map<string, { score: number; reasons: Set<string> }>();
+    const addScore = (id: string | null | undefined, score: number, reason: string) => {
+      if (!id || id === sourceId) return;
+      const entry = neighbors.get(id) ?? { score: 0, reasons: new Set<string>() };
+      entry.score += score;
+      entry.reasons.add(reason);
+      neighbors.set(id, entry);
+    };
+
+    const outRows = db
+      .prepare(
+        `SELECT target_card_id, target_path FROM card_links
+         WHERE source_card_id = ? AND target_card_id IS NOT NULL`,
+      )
+      .all(sourceId) as Array<{ target_card_id: string; target_path: string }>;
+    const backRows = db
+      .prepare('SELECT source_card_id FROM card_links WHERE target_card_id = ?')
+      .all(sourceId) as Array<{ source_card_id: string }>;
+
+    const hop1 = new Set<string>();
+    for (const row of outRows) {
+      hop1.add(row.target_card_id);
+      addScore(row.target_card_id, 4, 'links_to');
+    }
+    for (const row of backRows) {
+      hop1.add(row.source_card_id);
+      addScore(row.source_card_id, 4, 'linked_by');
+    }
+
+    const hop1Ids = [...hop1].filter((id) => id !== sourceId).slice(0, 80);
+    for (const group of chunks(hop1Ids, 300)) {
+      if (group.length === 0) continue;
+      const placeholders = group.map(() => '?').join(',');
+      const secondOut = db
+        .prepare(
+          `SELECT l.source_card_id AS via, l.target_card_id AS target
+           FROM card_links l
+           INNER JOIN cards c ON c.id = l.source_card_id AND c.archived = 0
+           WHERE l.source_card_id IN (${placeholders}) AND l.target_card_id IS NOT NULL`,
+        )
+        .all(...group) as Array<{ via: string; target: string }>;
+      for (const row of secondOut) addScore(row.target, 1.5, 'second_hop');
+      const secondIn = db
+        .prepare(
+          `SELECT l.target_card_id AS via, l.source_card_id AS source
+           FROM card_links l
+           INNER JOIN cards c ON c.id = l.source_card_id AND c.archived = 0
+           WHERE l.target_card_id IN (${placeholders})`,
+        )
+        .all(...group) as Array<{ via: string; source: string }>;
+      for (const row of secondIn) addScore(row.source, 1.5, 'second_hop_backlink');
+    }
+
+    const sourceTags = (db
+      .prepare('SELECT tag FROM card_tags WHERE card_id = ?')
+      .all(sourceId) as Array<{ tag: string }>).map((row) => row.tag);
+    if (sourceTags.length > 0) {
+      // Weight shared tags by rarity (IDF). Ubiquitous tags like "bilibili"
+      // must not turn every card in the library into a "related" card.
+      const totalTagged = (db.prepare('SELECT COUNT(*) AS n FROM cards WHERE archived = 0').get() as { n: number }).n;
+      const tagPlaceholders = sourceTags.map(() => '?').join(',');
+      const freqRows = db
+        .prepare(`SELECT tag, COUNT(*) AS n FROM card_tags WHERE tag IN (${tagPlaceholders}) GROUP BY tag`)
+        .all(...sourceTags) as Array<{ tag: string; n: number }>;
+      const weights = new Map<string, number>();
+      for (const row of freqRows) {
+        const weight = Math.min(2.5, Math.log((totalTagged + 1) / (row.n + 1)));
+        if (weight >= 0.25) weights.set(row.tag, weight);
+      }
+      const rareTags = [...weights.keys()];
+      if (rareTags.length > 0) {
+        const rarePlaceholders = rareTags.map(() => '?').join(',');
+        const sharedRows = db
+          .prepare(
+            `SELECT card_id, tag FROM card_tags
+             WHERE tag IN (${rarePlaceholders}) AND card_id != ?`,
+          )
+          .all(...rareTags, sourceId) as Array<{ card_id: string; tag: string }>;
+        const perCandidate = new Map<string, { score: number; count: number }>();
+        for (const row of sharedRows) {
+          const entry = perCandidate.get(row.card_id) ?? { score: 0, count: 0 };
+          entry.score += weights.get(row.tag) ?? 0;
+          entry.count += 1;
+          perCandidate.set(row.card_id, entry);
+        }
+        for (const [candidateId, entry] of perCandidate) {
+          addScore(candidateId, Math.round(entry.score * 100) / 100, `shared_tags:${entry.count}`);
+        }
+      }
+    }
+
+    if (outRows.length <= 100) {
+      const coRows = db
+        .prepare(
+          `SELECT b.source_card_id AS id, COUNT(*) AS shared
+           FROM card_links a
+           JOIN card_links b ON a.target_card_id = b.target_card_id
+           WHERE a.source_card_id = ? AND a.target_card_id IS NOT NULL AND b.source_card_id != ?
+           GROUP BY b.source_card_id`,
+        )
+        .all(sourceId, sourceId) as Array<{ id: string; shared: number }>;
+      for (const row of coRows) {
+        addScore(row.id, Math.min(3, row.shared) * 1.0, `co_citation:${row.shared}`);
+      }
+    }
+
+    const ranked = [...neighbors.entries()]
+      .map(([id, entry]) => ({ id, score: entry.score, reasons: [...entry.reasons].sort() }))
+      .sort((left, right) => right.score - left.score || left.id.localeCompare(right.id))
+      .slice(0, Math.max(limit * 3, 30));
+    if (ranked.length === 0) return [];
+
+    const dimensions = readDimensions();
+    const ids = ranked.map((entry) => entry.id);
+    const cardRows = new Map<string, CardRow>();
+    for (const group of chunks(ids, 500)) {
+      const placeholders = group.map(() => '?').join(',');
+      const rows = db
+        .prepare(
+          `SELECT id, title, path, summary, source_hash, archived, created_at, updated_at, position
+           FROM cards WHERE archived = 0 AND id IN (${placeholders})`,
+        )
+        .all(...group) as CardRow[];
+      for (const row of rows) cardRows.set(row.id, row);
+    }
+    const activeRanked = ranked.filter((entry) => cardRows.has(entry.id)).slice(0, limit);
+    if (activeRanked.length === 0) return [];
+    const stored = readStoredCards(
+      activeRanked.map((entry) => cardRows.get(entry.id) as CardRow),
+      dimensions,
+    );
+    return activeRanked.map((entry, index) => ({
+      card: stored[index],
+      score: Math.round(entry.score * 1000) / 1000,
+      reasons: entry.reasons,
+    }));
   }
 
   function getCard(idOrPath: string): StoredCard | null {
@@ -635,7 +1068,7 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
     const row = findCardRow(idOrPath);
     if (!row) return null;
     const valuesByCard = readValuesForCards([row.id], dimensions);
-    return toTextItem(row, dimensions, valuesByCard);
+    return toTextItem(row, dimensions, valuesByCard, readCardRelations(row.id));
   }
 
   function createCard(input: NewCardInput): StoredCard {
@@ -657,6 +1090,8 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
       insertCard.run(id, title, path, summary, input.sourceHash ?? '', createdAt, updatedAt, row.next);
       for (const dim of dimensions) insertValueSafe(id, dim.id, 0);
       for (const [dimId, value] of values) insertValueSafe(id, dimId, value);
+      if (input.tags !== undefined) writeTagsForCard(id, input.tags);
+      writeFtsForCard(id);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
@@ -688,6 +1123,8 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
         `UPDATE cards SET title = ?, path = ?, summary = ?, source_hash = ?, archived = ?, updated_at = ? WHERE id = ?`,
       ).run(title, path, summary, sourceHash, archived, updatedAt, row.id);
       for (const [dimId, value] of values) insertValueSafe(row.id, dimId, value);
+      if (patch.tags !== undefined) writeTagsForCard(row.id, patch.tags);
+      writeFtsForCard(row.id);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
@@ -699,6 +1136,7 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
   function deleteCard(idOrPath: string): boolean {
     const row = findCardRow(idOrPath);
     if (!row) return false;
+    deleteFts.run(row.id);
     const result = db.prepare('DELETE FROM cards WHERE id = ?').run(row.id) as RunResult;
     return Number(result.changes) > 0;
   }
@@ -770,6 +1208,7 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
         `UPDATE cards SET title = ?, path = ?, summary = ?, source_hash = ?, archived = 0, updated_at = ?, position = ? WHERE id = ?`,
       );
       const archiveRow = db.prepare('UPDATE cards SET archived = 1, updated_at = ? WHERE id = ?');
+      const syncedCards: Array<{ card: SyncCardInput; cardId: string }> = [];
 
       for (const card of incoming) {
         const path = normalizeCardPath(card.path);
@@ -828,7 +1267,29 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
           if (!Number.isFinite(value)) continue;
           insertValueSafe(cardId, dimId, value);
         }
+        syncedCards.push({ card, cardId });
       }
+
+      // Rebuild the relation layer from the complete scan. Targets are resolved
+      // against active paths so renames do not leave dangling edges behind.
+      clearLinks.run();
+      clearTags.run();
+      const activePathToId = new Map<string, string>();
+      for (const row of db.prepare('SELECT id, path FROM cards WHERE archived = 0').all() as Array<{ id: string; path: string }>) {
+        activePathToId.set(normalizeCardPath(row.path), row.id);
+      }
+      for (const { card, cardId } of syncedCards) {
+        writeTagsForCard(cardId, card.tags ?? []);
+        for (const link of card.links ?? []) {
+          const targetPath = normalizeCardPath(link.target);
+          if (!targetPath) continue;
+          const targetId = activePathToId.get(targetPath) ?? null;
+          const kind =
+            link.kind === 'markdown' || link.kind === 'manual' ? link.kind : 'wikilink';
+          insertLink.run(cardId, targetPath, targetId, kind);
+        }
+      }
+      rebuildFts();
 
       if (options.archiveMissing !== false) {
         for (const row of existingRows) {
@@ -880,6 +1341,18 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
   if (countRow.n === 0 && options.seed !== false) {
     saveState(createDefaultState());
   }
+  const activeCountRow = db.prepare('SELECT COUNT(*) AS n FROM cards WHERE archived = 0').get() as { n: number };
+  const ftsCountRow = db.prepare('SELECT COUNT(*) AS n FROM card_fts').get() as { n: number };
+  if (activeCountRow.n > 0 && ftsCountRow.n === 0) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      rebuildFts();
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
 
   return {
     getState,
@@ -889,6 +1362,7 @@ export function openCanvasDb(dbPath: string, options: { seed?: boolean } = {}): 
     replaceAnchors,
     upsertAnchor,
     searchCards,
+    getRelatedCards,
     getCard,
     createCard,
     updateCard,
